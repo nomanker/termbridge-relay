@@ -13,6 +13,11 @@ erl_crash.dump
 /dist/
 /macos/.build/
 /macos/.swiftpm/
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
 .DS_Store
+
 
 

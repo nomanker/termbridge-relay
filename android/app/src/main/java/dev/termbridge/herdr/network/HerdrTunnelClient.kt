@@ -1,0 +1,253 @@
+package dev.termbridge.herdr.network
+
+import dev.termbridge.herdr.data.PairingConfig
+import dev.termbridge.herdr.protocol.Auth
+import dev.termbridge.herdr.protocol.Frame
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.withTimeout
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import okio.ByteString.Companion.toByteString
+import java.io.ByteArrayOutputStream
+import java.nio.charset.StandardCharsets
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Maintains a WebSocket connection bound to a specific Herdr host (`hostId`)
+ * and multiplexes NDJSON RPC calls over TermBridge binary stream frames
+ * targeting `"herdr"` -> remote Mac `herdr.sock`.
+ */
+class HerdrTunnelClient(
+    private val config: PairingConfig,
+    val hostId: String,
+    private val deviceName: String = "Android Herdr",
+) {
+    private val httpClient: OkHttpClient = TlsPinning.buildClient(config.relayUrl, config.tlsPin)
+    private val instanceId: String = "android-tun-${UUID.randomUUID().toString().take(8)}"
+    private val nextStreamId = AtomicInteger(1)
+    private val pendingStreams = ConcurrentHashMap<Int, PendingRpcStream>()
+
+    @Volatile private var webSocket: WebSocket? = null
+    @Volatile private var closed = false
+    private val readyDeferred = CompletableDeferred<Unit>()
+
+    private class PendingRpcStream(
+        val openDeferred: CompletableDeferred<Unit> = CompletableDeferred(),
+        val responseDeferred: CompletableDeferred<String> = CompletableDeferred(),
+        val buffer: ByteArrayOutputStream = ByteArrayOutputStream(),
+    )
+
+    init {
+        openSocket()
+    }
+
+    val isClosed: Boolean
+        get() = closed
+
+    private fun openSocket() {
+        val reqBuilder = Request.Builder().url(config.relayUrl.trim())
+        if (Auth.isRoomPath(config.relayUrl)) {
+            reqBuilder.header(Auth.ROOM_KEY_HEADER, config.secret.trim())
+        }
+
+        val listener = object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                handleFrame(webSocket, bytes.toByteArray())
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(code, reason)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                val msg = if (reason.isNotBlank()) "隧道已关闭 ($code: $reason)" else "隧道已关闭 ($code)"
+                failAll(IllegalStateException(msg))
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                val msg = response?.let { "HTTP ${it.code}: ${t.message}" } ?: (t.message ?: "隧道连接失败")
+                failAll(IllegalStateException(msg, t))
+            }
+        }
+
+        webSocket = httpClient.newWebSocket(reqBuilder.build(), listener)
+    }
+
+    suspend fun awaitReady(timeoutMs: Long = 10_000L) {
+        try {
+            withTimeout(timeoutMs) {
+                readyDeferred.await()
+            }
+        } catch (e: TimeoutCancellationException) {
+            throw IllegalStateException("连接远端主机 $hostId 超时", e)
+        }
+    }
+
+    /**
+     * Opens a `"herdr"` stream through HostBridge to remote `herdr.sock`,
+     * writes one NDJSON request line + half-close (SHUT_WR), and returns the
+     * NDJSON response line.
+     */
+    suspend fun requestNdjson(requestLine: String, timeoutMs: Long = 12_000L): String {
+        if (closed) throw IllegalStateException("隧道已断开")
+        awaitReady(minOf(timeoutMs, 8_000L))
+        val ws = webSocket ?: throw IllegalStateException("WebSocket 不可用")
+
+        val streamId = nextStreamId.getAndIncrement()
+        val stream = PendingRpcStream()
+        pendingStreams[streamId] = stream
+
+        try {
+            val sentOpen = ws.send(Frame.encodeStreamOpen(streamId, "herdr").toByteString())
+            if (!sentOpen) throw IllegalStateException("发送 stream_open 失败")
+
+            withTimeout(minOf(timeoutMs, 5_000L)) {
+                stream.openDeferred.await()
+            }
+
+            val payload = (if (requestLine.endsWith("\n")) requestLine else "$requestLine\n")
+                .toByteArray(StandardCharsets.UTF_8)
+            val sentData = ws.send(Frame.encodeStreamData(streamId, payload).toByteString())
+            val sentHalfClose = ws.send(Frame.encodeStreamHalfClose(streamId).toByteString())
+            if (!sentData || !sentHalfClose) {
+                throw IllegalStateException("发送 Herdr 请求失败")
+            }
+
+            return withTimeout(timeoutMs) {
+                stream.responseDeferred.await()
+            }
+        } catch (e: TimeoutCancellationException) {
+            ws.send(Frame.encodeStreamClose(streamId).toByteString())
+            throw IllegalStateException("Herdr RPC 请求超时", e)
+        } finally {
+            pendingStreams.remove(streamId)
+        }
+    }
+
+    fun close() {
+        if (closed) return
+        closed = true
+        failAll(IllegalStateException("隧道已主动关闭"))
+        webSocket?.close(1000, "client close")
+        webSocket = null
+        httpClient.dispatcher.executorService.shutdown()
+    }
+
+    private fun handleFrame(ws: WebSocket, bytes: ByteArray) {
+        val decoded = runCatching { Frame.decode(bytes) }.getOrNull() ?: return
+        when (decoded) {
+            is Frame.Decoded.Control -> handleControl(ws, decoded.message)
+            is Frame.Decoded.StreamOpenOk -> {
+                pendingStreams[decoded.streamId]?.openDeferred?.complete(Unit)
+            }
+            is Frame.Decoded.StreamError -> {
+                val err = IllegalStateException("Herdr 通道错误: ${decoded.reason}")
+                pendingStreams.remove(decoded.streamId)?.let { s ->
+                    s.openDeferred.completeExceptionally(err)
+                    s.responseDeferred.completeExceptionally(err)
+                }
+            }
+            is Frame.Decoded.StreamData -> {
+                val stream = pendingStreams[decoded.streamId] ?: return
+                synchronized(stream.buffer) {
+                    stream.buffer.write(decoded.data)
+                    val current = stream.buffer.toString(StandardCharsets.UTF_8.name())
+                    val newlineIdx = current.indexOf('\n')
+                    if (newlineIdx >= 0) {
+                        val line = current.substring(0, newlineIdx).trim()
+                        if (line.isNotEmpty() && !stream.responseDeferred.isCompleted) {
+                            stream.responseDeferred.complete(line)
+                            ws.send(Frame.encodeStreamClose(decoded.streamId).toByteString())
+                        }
+                    }
+                }
+            }
+            is Frame.Decoded.StreamHalfClose,
+            is Frame.Decoded.StreamClose,
+            -> {
+                val streamId = when (decoded) {
+                    is Frame.Decoded.StreamHalfClose -> decoded.streamId
+                    is Frame.Decoded.StreamClose -> decoded.streamId
+                    else -> return
+                }
+                val stream = pendingStreams[streamId] ?: return
+                val text = synchronized(stream.buffer) {
+                    stream.buffer.toString(StandardCharsets.UTF_8.name()).trim()
+                }
+                if (text.isNotEmpty()) {
+                    val firstLine = text.lineSequence().firstOrNull { it.isNotBlank() } ?: text
+                    stream.responseDeferred.complete(firstLine)
+                } else if (!stream.responseDeferred.isCompleted) {
+                    val err = IllegalStateException("Herdr 返回空响应")
+                    stream.openDeferred.completeExceptionally(err)
+                    stream.responseDeferred.completeExceptionally(err)
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    private fun handleControl(ws: WebSocket, msg: Map<String, Any?>) {
+        when (msg["t"] as? String) {
+            "auth_challenge" -> {
+                val nonce = msg["nonce"] as? String ?: ""
+                val required = msg["required"] as? Boolean ?: true
+                if (required && nonce.isNotEmpty()) {
+                    val mac = Auth.hmacSha256Hex(config.secret.trim(), nonce)
+                    ws.send(Frame.encodeControl(mapOf("t" to "auth_response", "mac" to mac)).toByteString())
+                }
+                ws.send(
+                    Frame.encodeControl(
+                        mapOf(
+                            "t" to "hello",
+                            "role" to "client",
+                            "hostId" to hostId,
+                            "name" to deviceName,
+                            "wantsHosts" to false,
+                            "wantsTopology" to false,
+                            "clientInstanceId" to instanceId,
+                        )
+                    ).toByteString()
+                )
+            }
+
+            "host_status" -> {
+                val online = msg["online"] as? Boolean ?: false
+                if (online) {
+                    readyDeferred.complete(Unit)
+                } else if (!readyDeferred.isCompleted) {
+                    readyDeferred.completeExceptionally(
+                        IllegalStateException("主机 $hostId 当前离线")
+                    )
+                }
+            }
+
+            "error" -> {
+                val detail = msg["message"] as? String ?: msg["code"] as? String ?: "Relay 错误"
+                if (!readyDeferred.isCompleted) {
+                    readyDeferred.completeExceptionally(IllegalStateException(detail))
+                }
+            }
+        }
+    }
+
+    private fun failAll(error: Throwable) {
+        closed = true
+        if (!readyDeferred.isCompleted) {
+            readyDeferred.completeExceptionally(error)
+        }
+        val entries = pendingStreams.values.toList()
+        pendingStreams.clear()
+        for (stream in entries) {
+            stream.openDeferred.completeExceptionally(error)
+            stream.responseDeferred.completeExceptionally(error)
+        }
+    }
+}

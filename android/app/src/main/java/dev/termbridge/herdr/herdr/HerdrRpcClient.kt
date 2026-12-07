@@ -1,0 +1,107 @@
+package dev.termbridge.herdr.herdr
+
+import dev.termbridge.herdr.network.HerdrTunnelClient
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * High-level typed client for Herdr's public NDJSON Unix-socket API,
+ * tunneled through [HerdrTunnelClient].
+ */
+class HerdrRpcClient(
+    private val tunnel: HerdrTunnelClient,
+) {
+    private val seq = AtomicLong(1L)
+    private val inputLocks = ConcurrentHashMap<String, Mutex>()
+
+    val hostId: String get() = tunnel.hostId
+    val isClosed: Boolean get() = tunnel.isClosed
+
+    suspend fun snapshot(): HerdrSnapshot {
+        val resp = call("session.snapshot", JSONObject())
+        return HerdrParser.parseSnapshot(resp)
+    }
+
+    suspend fun readVisible(paneId: String): PaneReadResult {
+        val params = JSONObject()
+            .put("pane_id", paneId)
+            .put("source", "visible")
+            .put("format", "ansi")
+            .put("strip_ansi", false)
+        val resp = call("pane.read", params)
+        return HerdrParser.parsePaneRead(resp)
+    }
+
+    suspend fun readRecent(paneId: String, lines: Int = 200): PaneReadResult {
+        val params = JSONObject()
+            .put("pane_id", paneId)
+            .put("source", "recent")
+            .put("format", "text")
+            .put("strip_ansi", true)
+            .put("lines", lines)
+        val resp = call("pane.read", params)
+        return HerdrParser.parsePaneRead(resp)
+    }
+
+    /**
+     * Sends UTF-8 text and optionally an `enter` key in strict per-pane order
+     * so `enter` can never overtake preceding text over the network.
+     */
+    suspend fun sendText(paneId: String, text: String, pressEnter: Boolean = true) {
+        val lock = inputLocks.getOrPut(paneId) { Mutex() }
+        lock.withLock {
+            if (text.isNotEmpty()) {
+                val resp = call(
+                    "pane.send_input",
+                    JSONObject()
+                        .put("pane_id", paneId)
+                        .put("text", text),
+                )
+                HerdrParser.checkOk(resp)
+            }
+            if (pressEnter) {
+                val resp = call(
+                    "pane.send_input",
+                    JSONObject()
+                        .put("pane_id", paneId)
+                        .put("keys", JSONArray().put("enter")),
+                )
+                HerdrParser.checkOk(resp)
+            }
+        }
+    }
+
+    suspend fun sendKeys(paneId: String, vararg keys: String) {
+        if (keys.isEmpty()) return
+        val lock = inputLocks.getOrPut(paneId) { Mutex() }
+        lock.withLock {
+            val arr = JSONArray()
+            for (k in keys) arr.put(k)
+            val resp = call(
+                "pane.send_input",
+                JSONObject()
+                    .put("pane_id", paneId)
+                    .put("keys", arr),
+            )
+            HerdrParser.checkOk(resp)
+        }
+    }
+
+    fun close() {
+        tunnel.close()
+    }
+
+    private suspend fun call(method: String, params: JSONObject): JSONObject {
+        val id = "m${seq.getAndIncrement()}"
+        val req = JSONObject()
+            .put("id", id)
+            .put("method", method)
+            .put("params", params)
+        val rawLine = tunnel.requestNdjson(req.toString())
+        return JSONObject(rawLine)
+    }
+}

@@ -67,8 +67,34 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
 
+  build-android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Android Debug APK
+        working-directory: android
+        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
+
+      - name: Package Android APK
+        run: |
+          mkdir -p dist
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist/TermBridge-Herdr-android-debug.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: dist/*.apk
+
   publish:
-    needs: build
+    needs: [build, build-android]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -80,7 +106,7 @@ jobs:
 
       - name: Generate SHA256SUMS
         working-directory: artifacts
-        run: sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+        run: sha256sum *.tar.gz *.zip *.apk > SHA256SUMS.txt
 
       - name: Determine release tag
         id: tag
@@ -99,6 +125,7 @@ jobs:
           files: |
             artifacts/*.tar.gz
             artifacts/*.zip
+            artifacts/*.apk
             artifacts/SHA256SUMS.txt
             deploy/termbridge-relay.service
             deploy/termbridge-relay.env.example
