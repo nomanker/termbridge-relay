@@ -28,6 +28,7 @@ final class RelayRuntime: ObservableObject {
     @Published var launchAtLogin: Bool = false
     @Published var activeRemoteHostID: String?
     @Published var uploadingClipboardImage: Bool = false
+    @Published var updateState: UpdateCheckState = .idle
 
     private var monitorProcess: Process?
     private var monitorStdinPipe: Pipe?
@@ -46,6 +47,7 @@ final class RelayRuntime: ObservableObject {
         self.hotKey = GlobalHotKey { [weak self] in
             self?.uploadClipboardImageToRemote()
         }
+        checkForUpdates(silent: true)
     }
 
     // MARK: - Bundled Elixir Release Discovery
@@ -280,6 +282,59 @@ final class RelayRuntime: ObservableObject {
         }
         saveAndReconnect(updated)
         showToast("已导入配对配置并重新连接")
+    }
+
+    func checkForUpdates(silent: Bool = false) {
+        if case .checking = updateState { return }
+        if case .downloading = updateState { return }
+        if !silent {
+            updateState = .checking
+            lastError = nil
+        }
+        Task { [weak self] in
+            do {
+                let info = try await AppUpdater.checkForUpdates()
+                await MainActor.run {
+                    guard let self else { return }
+                    if let info {
+                        self.updateState = .available(info)
+                    } else if !silent {
+                        self.updateState = .upToDate
+                        self.showToast("当前已是最新版本 v\(AppUpdater.currentVersion)")
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    guard let self else { return }
+                    if !silent {
+                        self.updateState = .failed(error.localizedDescription)
+                        self.lastError = "检查更新失败：\(error.localizedDescription)"
+                    }
+                }
+            }
+        }
+    }
+
+    func installAvailableUpdate() {
+        guard case .available(let info) = updateState else { return }
+        updateState = .downloading("正在下载 v\(info.version)...")
+        lastError = nil
+        Task { [weak self] in
+            do {
+                try await AppUpdater.downloadAndInstall(info)
+                await MainActor.run {
+                    guard let self else { return }
+                    self.shutdown()
+                    NSApp.terminate(nil)
+                }
+            } catch {
+                await MainActor.run {
+                    guard let self else { return }
+                    self.updateState = .available(info)
+                    self.lastError = "更新失败：\(error.localizedDescription)"
+                }
+            }
+        }
     }
 
     func shutdown() {

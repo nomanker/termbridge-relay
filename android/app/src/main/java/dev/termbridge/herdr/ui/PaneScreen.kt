@@ -50,16 +50,25 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -81,6 +90,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.termbridge.herdr.data.FileDownloader
 import dev.termbridge.herdr.herdr.PaneBlock
 
 private data class QuickKey(
@@ -106,7 +116,7 @@ private val QUICK_KEYS = listOf(
     QuickKey("Ctrl+L", "ctrl+l"),
 )
 
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun PaneScreen(
     viewer: PaneViewerState,
@@ -120,6 +130,8 @@ fun PaneScreen(
     onPickImages: () -> Unit,
     onAttachImageUris: (List<Uri>) -> Unit,
     onRemoveAttachment: (String) -> Unit,
+    onRetryAttachment: (String) -> Unit,
+    onDownloadFile: (String) -> Unit,
     onSendMessage: (String, Boolean) -> Unit,
     onSendKey: (String) -> Unit,
 ) {
@@ -129,6 +141,7 @@ fun PaneScreen(
     val horizontalScroll = rememberScrollState()
     val coroutineScope = rememberCoroutineScope()
     var hasInitialScrolled by remember(viewer.pane.paneId) { mutableStateOf(false) }
+    var showFilesSheet by remember { mutableStateOf(false) }
 
     val receiveContentListener = remember(onAttachImageUris) {
         ReceiveContentListener { transferableContent ->
@@ -252,6 +265,33 @@ fun PaneScreen(
                 )
             }
 
+            // Remote file downloads button
+            IconButton(onClick = { showFilesSheet = true }) {
+                Box {
+                    Icon(
+                        imageVector = Icons.Default.Download,
+                        contentDescription = "下载远端文件",
+                        tint = if (viewer.detectedFiles.isNotEmpty()) HerdrColors.Accent else HerdrColors.TextSecondary,
+                    )
+                    if (viewer.detectedFiles.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .size(14.dp)
+                                .clip(CircleShape)
+                                .background(HerdrColors.Accent),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = minOf(viewer.detectedFiles.size, 9).toString(),
+                                color = HerdrColors.Background,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                }
+            }
             // Mobile Reading vs Raw Terminal mode toggle
             IconButton(onClick = onToggleCompactMobile) {
                 Icon(
@@ -558,6 +598,7 @@ fun PaneScreen(
                     AttachmentThumbnailChip(
                         attachment = att,
                         onRemove = { onRemoveAttachment(att.id) },
+                        onRetry = { onRetryAttachment(att.id) },
                     )
                 }
             }
@@ -666,12 +707,215 @@ fun PaneScreen(
             }
         }
     }
+
+    if (showFilesSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        var customPath by remember { mutableStateOf("") }
+
+        ModalBottomSheet(
+            onDismissRequest = { showFilesSheet = false },
+            sheetState = sheetState,
+            containerColor = HerdrColors.Surface,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = "下载远端文件",
+                    color = HerdrColors.TextPrimary,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = "自动识别当前窗口中出现的 Mac 文件路径，下载后保存到手机 Download/TermBridgeHerdr/（私密凭据文件受保护禁止下载）。",
+                    color = HerdrColors.TextSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = customPath,
+                        onValueChange = { customPath = it },
+                        placeholder = { Text("手动输入 Mac 路径（如 ~/Desktop/a.png）", fontSize = 12.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(
+                        onClick = {
+                            val p = customPath.trim()
+                            if (p.isNotEmpty()) onDownloadFile(p)
+                        },
+                        enabled = customPath.trim().isNotEmpty(),
+                    ) {
+                        Text("下载")
+                    }
+                }
+
+                // Show custom path download status if initiated
+                val customKey = customPath.trim()
+                if (customKey.isNotEmpty() && viewer.downloads.containsKey(customKey)) {
+                    DownloadStatusBanner(
+                        state = viewer.downloads[customKey]!!,
+                        onOpen = { saved ->
+                            if (!FileDownloader.openFile(context, saved)) {
+                                Toast.makeText(context, "已保存到 ${saved.savedLocationLabel}", Toast.LENGTH_LONG).show()
+                            }
+                        },
+                    )
+                }
+
+                if (viewer.detectedFiles.isEmpty()) {
+                    Text(
+                        text = "当前窗口输出中暂未检测到文件路径，可在上方手动输入路径下载。",
+                        color = HerdrColors.TextSecondary,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(vertical = 12.dp),
+                    )
+                } else {
+                    for (file in viewer.detectedFiles) {
+                        val dlState = viewer.downloads[file.remotePath]
+                        Surface(
+                            color = HerdrColors.Background,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, HerdrColors.Border),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = file.fileName,
+                                            color = HerdrColors.TextPrimary,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = file.shortDir,
+                                            color = HerdrColors.TextSecondary,
+                                            fontSize = 11.5.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+
+                                    when (dlState) {
+                                        is RemoteDownloadState.Downloading -> {
+                                            CircularProgressIndicator(
+                                                color = HerdrColors.Accent,
+                                                strokeWidth = 2.dp,
+                                                modifier = Modifier.size(22.dp),
+                                            )
+                                        }
+                                        is RemoteDownloadState.Done -> {
+                                            Button(
+                                                onClick = {
+                                                    if (!FileDownloader.openFile(context, dlState.saved)) {
+                                                        Toast.makeText(
+                                                            context,
+                                                            "已保存到 ${dlState.saved.savedLocationLabel}",
+                                                            Toast.LENGTH_LONG,
+                                                        ).show()
+                                                    }
+                                                },
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.FolderOpen,
+                                                    contentDescription = null,
+                                                    modifier = Modifier
+                                                        .size(16.dp)
+                                                        .padding(end = 4.dp),
+                                                )
+                                                Text("打开", fontSize = 12.sp)
+                                            }
+                                        }
+                                        else -> {
+                                            OutlinedButton(onClick = { onDownloadFile(file.remotePath) }) {
+                                                Text(if (dlState is RemoteDownloadState.Failed) "重试" else "下载", fontSize = 12.sp)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (dlState != null) {
+                                    DownloadStatusBanner(
+                                        state = dlState,
+                                        onOpen = { saved ->
+                                            FileDownloader.openFile(context, saved)
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(24.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun DownloadStatusBanner(
+    state: RemoteDownloadState,
+    onOpen: (dev.termbridge.herdr.data.SavedRemoteFile) -> Unit,
+) {
+    when (state) {
+        is RemoteDownloadState.Downloading -> {
+            if (state.progress != null) {
+                LinearProgressIndicator(
+                    progress = { state.progress },
+                    color = HerdrColors.Accent,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                LinearProgressIndicator(
+                    color = HerdrColors.Accent,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+        is RemoteDownloadState.Done -> {
+            Text(
+                text = "✓ 已保存到 ${state.saved.savedLocationLabel}",
+                color = HerdrColors.Green,
+                fontSize = 11.5.sp,
+                modifier = Modifier.clickable { onOpen(state.saved) },
+            )
+        }
+        is RemoteDownloadState.Failed -> {
+            Text(
+                text = "失败: ${state.error}",
+                color = HerdrColors.Red,
+                fontSize = 11.5.sp,
+            )
+        }
+    }
 }
 
 @Composable
 private fun AttachmentThumbnailChip(
     attachment: PendingAttachment,
     onRemove: () -> Unit,
+    onRetry: () -> Unit,
 ) {
     Box(
         modifier = Modifier
@@ -686,7 +930,8 @@ private fun AttachmentThumbnailChip(
                     AttachmentStatus.UPLOADING -> HerdrColors.Accent
                 },
                 shape = RoundedCornerShape(10.dp),
-            ),
+            )
+            .clickable(enabled = attachment.status == AttachmentStatus.FAILED) { onRetry() },
     ) {
         if (attachment.thumbnail != null) {
             Image(

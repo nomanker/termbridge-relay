@@ -58,7 +58,11 @@ jobs:
 
       - name: Build macOS Menu Bar App (.app zip)
         if: matrix.platform == 'macos'
-        run: ./macos/scripts/build-app.sh
+        env:
+          VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          export VERSION="${VERSION#v}"
+          ./macos/scripts/build-app.sh
 
       - uses: actions/upload-artifact@v4
         with:
@@ -79,13 +83,27 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: Build Android Debug APK
+      - name: Decode Android signing keystore (if configured)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > /tmp/android-signing.jks
+            echo "ANDROID_KEYSTORE_PATH=/tmp/android-signing.jks" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build Android APK
         working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
 
       - name: Package Android APK
         run: |
           mkdir -p dist
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist/TermBridge-Herdr-android.apk
           cp android/app/build/outputs/apk/debug/app-debug.apk dist/TermBridge-Herdr-android-debug.apk
 
       - uses: actions/upload-artifact@v4

@@ -13,6 +13,40 @@ struct MenuBarView: View {
         VStack(alignment: .leading, spacing: 12) {
             headerSection
 
+            if case .available(let info) = runtime.updateState {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .foregroundColor(.accentColor)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("发现新版本 v\(info.version)")
+                            .font(.caption.weight(.semibold))
+                        Text("当前 v\(AppUpdater.currentVersion)")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Button("一键更新") {
+                        runtime.installAvailableUpdate()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .padding(8)
+                .background(Color.accentColor.opacity(0.12))
+                .cornerRadius(8)
+            } else if case .downloading(let label) = runtime.updateState {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(label)
+                        .font(.caption)
+                    Spacer()
+                }
+                .padding(8)
+                .background(Color.accentColor.opacity(0.10))
+                .cornerRadius(8)
+            }
+
             if let toast = runtime.toastMessage {
                 Text(toast)
                     .font(.caption)
@@ -262,6 +296,23 @@ struct MenuBarView: View {
                 .toggleStyle(.checkbox)
 
                 Spacer()
+
+                Button {
+                    runtime.checkForUpdates(silent: false)
+                } label: {
+                    if case .checking = runtime.updateState {
+                        Text("检查中...")
+                    } else {
+                        Text("检查更新 (v\(AppUpdater.currentVersion))")
+                    }
+                }
+                .font(.caption)
+                .buttonStyle(.plain)
+                .foregroundColor(.accentColor)
+
+                Text("·")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
 
                 Button("退出") {
                     runtime.shutdown()

@@ -71,10 +71,21 @@ class MainActivity : ComponentActivity() {
                     Screen.PAIRING -> PairingScreen(
                         initialConfig = uiState.config,
                         canNavigateBack = uiState.config.isValid,
+                        updateState = uiState.updateState,
                         onBack = { controller.closePairingScreenIfConfigured() },
                         onScanQr = { launchQrScanner() },
                         onConnect = { controller.applyConfig(it) },
                         onDisconnect = { controller.disconnectAndReset() },
+                        onCheckUpdate = { controller.checkForUpdates(silent = false) },
+                        onInstallUpdate = {
+                            controller.downloadAndInstallUpdate(this) {
+                                Toast.makeText(
+                                    this,
+                                    "请先开启“允许安装未知应用”，返回后再点一次更新即可",
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                            }
+                        },
                     )
 
                     Screen.WORKSPACES -> WorkspacesScreen(
@@ -84,6 +95,15 @@ class MainActivity : ComponentActivity() {
                         onOpenSettings = { controller.openPairingScreen() },
                         onOpenPane = { controller.openPane(it) },
                         onClearSharedImages = { controller.clearQueuedSharedImages() },
+                        onInstallUpdate = {
+                            controller.downloadAndInstallUpdate(this) {
+                                Toast.makeText(
+                                    this,
+                                    "请先开启“允许安装未知应用”，返回后再点一次更新即可",
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                            }
+                        },
                     )
 
                     Screen.PANE -> {
@@ -105,6 +125,8 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onAttachImageUris = { uris -> controller.attachImageUris(this, uris) },
                                 onRemoveAttachment = { id -> controller.removeAttachment(id) },
+                                onRetryAttachment = { id -> controller.retryAttachment(id) },
+                                onDownloadFile = { path -> controller.downloadRemoteFile(this, path) },
                                 onSendMessage = { text, enter -> controller.sendComposerMessage(text, enter) },
                                 onSendKey = { key -> controller.sendKeys(key) },
                             )

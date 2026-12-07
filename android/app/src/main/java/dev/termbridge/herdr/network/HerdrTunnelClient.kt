@@ -13,11 +13,20 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+
+data class DownloadedFileMeta(
+    val name: String,
+    val size: Long,
+    val mime: String,
+)
 
 /**
  * Maintains a WebSocket connection bound to a specific Herdr host (`hostId`)
@@ -33,6 +42,7 @@ class HerdrTunnelClient(
     private val instanceId: String = UUID.randomUUID().toString()
     private val nextStreamId = AtomicInteger(1)
     private val pendingStreams = ConcurrentHashMap<Int, PendingRpcStream>()
+    private val pendingDownloads = ConcurrentHashMap<Int, PendingDownloadStream>()
 
     @Volatile private var webSocket: WebSocket? = null
     @Volatile private var closed = false
@@ -43,6 +53,101 @@ class HerdrTunnelClient(
         val responseDeferred: CompletableDeferred<String> = CompletableDeferred(),
         val buffer: ByteArrayOutputStream = ByteArrayOutputStream(),
     )
+
+    private class PendingDownloadStream(
+        val destFile: File,
+        val onProgress: (Long, Long) -> Unit,
+        val openDeferred: CompletableDeferred<Unit> = CompletableDeferred(),
+        val doneDeferred: CompletableDeferred<DownloadedFileMeta> = CompletableDeferred(),
+    ) {
+        val lock = Any()
+        var headerParsed = false
+        val headerBuf = ByteArrayOutputStream()
+        var meta: DownloadedFileMeta? = null
+        var output: FileOutputStream? = null
+        var receivedBytes: Long = 0L
+
+        fun appendChunk(data: ByteArray) {
+            synchronized(lock) {
+                if (doneDeferred.isCompleted) return
+                if (!headerParsed) {
+                    var newlineAt = -1
+                    for (i in data.indices) {
+                        if (data[i] == '\n'.code.toByte()) {
+                            newlineAt = i
+                            break
+                        }
+                    }
+                    if (newlineAt < 0) {
+                        headerBuf.write(data)
+                        return
+                    }
+                    headerBuf.write(data, 0, newlineAt)
+                    headerParsed = true
+                    val headerLine = headerBuf.toString(StandardCharsets.UTF_8.name()).trim()
+                    val json = try {
+                        JSONObject(headerLine)
+                    } catch (e: Exception) {
+                        fail(IllegalStateException("下载响应头无效", e))
+                        return
+                    }
+                    if (!json.optBoolean("ok", false)) {
+                        val msg = json.optString("error").ifBlank { "远端拒绝下载该文件" }
+                        fail(IllegalStateException(msg))
+                        return
+                    }
+                    val parsedMeta = DownloadedFileMeta(
+                        name = json.optString("name").ifBlank { destFile.name },
+                        size = json.optLong("size", -1L),
+                        mime = json.optString("mime").ifBlank { "application/octet-stream" },
+                    )
+                    meta = parsedMeta
+                    output = FileOutputStream(destFile)
+
+                    val bodyOffset = newlineAt + 1
+                    val bodyLen = data.size - bodyOffset
+                    if (bodyLen > 0) {
+                        output?.write(data, bodyOffset, bodyLen)
+                        receivedBytes += bodyLen
+                        onProgress(receivedBytes, parsedMeta.size)
+                    }
+                } else {
+                    output?.write(data)
+                    receivedBytes += data.size
+                    onProgress(receivedBytes, meta?.size ?: -1L)
+                }
+            }
+        }
+
+        fun finish() {
+            synchronized(lock) {
+                runCatching { output?.flush() }
+                runCatching { output?.close() }
+                output = null
+                if (!doneDeferred.isCompleted) {
+                    val m = meta
+                    if (m != null) {
+                        doneDeferred.complete(m)
+                    } else {
+                        val raw = headerBuf.toString(StandardCharsets.UTF_8.name()).trim()
+                        val msg = runCatching { JSONObject(raw).optString("error") }.getOrNull()
+                            ?.takeIf { it.isNotBlank() } ?: "远端返回空下载响应"
+                        doneDeferred.completeExceptionally(IllegalStateException(msg))
+                    }
+                }
+            }
+        }
+
+        fun fail(err: Throwable) {
+            synchronized(lock) {
+                runCatching { output?.close() }
+                output = null
+                runCatching { destFile.delete() }
+                if (!openDeferred.isCompleted) openDeferred.completeExceptionally(err)
+                if (!doneDeferred.isCompleted) doneDeferred.completeExceptionally(err)
+            }
+        }
+    }
 
     init {
         openSocket()
@@ -189,6 +294,52 @@ class HerdrTunnelClient(
         }
     }
 
+    /**
+     * Streams a remote file over `stream_open("download")` directly to [destFile].
+     */
+    suspend fun downloadFile(
+        remotePath: String,
+        destFile: File,
+        timeoutMs: Long = 120_000L,
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+    ): DownloadedFileMeta {
+        if (closed) throw IllegalStateException("隧道已断开")
+        awaitReady(minOf(timeoutMs, 8_000L))
+        val ws = webSocket ?: throw IllegalStateException("WebSocket 不可用")
+
+        val streamId = nextStreamId.getAndIncrement()
+        val dl = PendingDownloadStream(destFile = destFile, onProgress = onProgress)
+        pendingDownloads[streamId] = dl
+
+        try {
+            if (!ws.send(Frame.encodeStreamOpen(streamId, "download").toByteString())) {
+                throw IllegalStateException("发送 download stream_open 失败")
+            }
+
+            withTimeout(minOf(timeoutMs, 6_000L)) {
+                dl.openDeferred.await()
+            }
+
+            val reqJson = (JSONObject().put("path", remotePath).toString() + "\n")
+                .toByteArray(StandardCharsets.UTF_8)
+            if (!ws.send(Frame.encodeStreamData(streamId, reqJson).toByteString()) ||
+                !ws.send(Frame.encodeStreamHalfClose(streamId).toByteString())
+            ) {
+                throw IllegalStateException("发送下载请求失败")
+            }
+
+            return withTimeout(timeoutMs) {
+                dl.doneDeferred.await()
+            }
+        } catch (e: TimeoutCancellationException) {
+            ws.send(Frame.encodeStreamClose(streamId).toByteString())
+            dl.fail(IllegalStateException("文件下载超时", e))
+            throw IllegalStateException("文件下载超时", e)
+        } finally {
+            pendingDownloads.remove(streamId)
+        }
+    }
+
     fun close() {
         if (closed) return
         closed = true
@@ -204,6 +355,7 @@ class HerdrTunnelClient(
             is Frame.Decoded.Control -> handleControl(ws, decoded.message)
             is Frame.Decoded.StreamOpenOk -> {
                 pendingStreams[decoded.streamId]?.openDeferred?.complete(Unit)
+                pendingDownloads[decoded.streamId]?.openDeferred?.complete(Unit)
             }
             is Frame.Decoded.StreamError -> {
                 val err = IllegalStateException("Herdr 通道错误: ${decoded.reason}")
@@ -211,8 +363,14 @@ class HerdrTunnelClient(
                     s.openDeferred.completeExceptionally(err)
                     s.responseDeferred.completeExceptionally(err)
                 }
+                pendingDownloads.remove(decoded.streamId)?.fail(err)
             }
             is Frame.Decoded.StreamData -> {
+                val dl = pendingDownloads[decoded.streamId]
+                if (dl != null) {
+                    dl.appendChunk(decoded.data)
+                    return
+                }
                 val stream = pendingStreams[decoded.streamId] ?: return
                 synchronized(stream.buffer) {
                     stream.buffer.write(decoded.data)
@@ -234,6 +392,10 @@ class HerdrTunnelClient(
                     is Frame.Decoded.StreamHalfClose -> decoded.streamId
                     is Frame.Decoded.StreamClose -> decoded.streamId
                     else -> return
+                }
+                pendingDownloads[streamId]?.let { dl ->
+                    dl.finish()
+                    return
                 }
                 val stream = pendingStreams[streamId] ?: return
                 val text = synchronized(stream.buffer) {
@@ -312,6 +474,11 @@ class HerdrTunnelClient(
         for (stream in entries) {
             stream.openDeferred.completeExceptionally(error)
             stream.responseDeferred.completeExceptionally(error)
+        }
+        val dls = pendingDownloads.values.toList()
+        pendingDownloads.clear()
+        for (dl in dls) {
+            dl.fail(error)
         }
     }
 }

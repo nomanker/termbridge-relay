@@ -11,10 +11,45 @@ android {
         applicationId = "dev.termbridge.herdr"
         minSdk = 24
         targetSdk = 36
-        versionCode = 5
-        versionName = "0.5.1"
+        versionCode = 7
+        versionName = "0.7.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    val ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
+    val ksPass = System.getenv("ANDROID_KEYSTORE_PASS")
+    val ksAlias = System.getenv("ANDROID_KEY_ALIAS")
+    val ksKeyPass = System.getenv("ANDROID_KEY_PASS")
+    val hasConsistentSigning = !ksPath.isNullOrBlank() &&
+        file(ksPath).exists() &&
+        !ksPass.isNullOrBlank() &&
+        !ksAlias.isNullOrBlank() &&
+        !ksKeyPass.isNullOrBlank()
+
+    signingConfigs {
+        if (hasConsistentSigning) {
+            create("consistent") {
+                storeFile = file(ksPath!!)
+                storePassword = ksPass
+                keyAlias = ksAlias
+                keyPassword = ksKeyPass
+            }
+        }
+    }
+
+    buildTypes {
+        getByName("debug") {
+            if (hasConsistentSigning) {
+                signingConfig = signingConfigs.getByName("consistent")
+            }
+        }
+        getByName("release") {
+            isMinifyEnabled = false
+            if (hasConsistentSigning) {
+                signingConfig = signingConfigs.getByName("consistent")
+            }
+        }
     }
 
     buildFeatures {

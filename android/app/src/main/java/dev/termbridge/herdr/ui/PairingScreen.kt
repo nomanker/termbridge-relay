@@ -44,16 +44,21 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.termbridge.herdr.BuildConfig
+import dev.termbridge.herdr.data.AndroidUpdateState
 import dev.termbridge.herdr.data.PairingConfig
 
 @Composable
 fun PairingScreen(
     initialConfig: PairingConfig,
     canNavigateBack: Boolean,
+    updateState: AndroidUpdateState,
     onBack: () -> Unit,
     onScanQr: () -> Unit,
     onConnect: (PairingConfig) -> Unit,
     onDisconnect: () -> Unit,
+    onCheckUpdate: () -> Unit,
+    onInstallUpdate: () -> Unit,
 ) {
     val context = LocalContext.current
     var relayUrl by remember(initialConfig) { mutableStateOf(initialConfig.relayUrl) }
@@ -274,6 +279,70 @@ fun PairingScreen(
                         modifier = Modifier.align(Alignment.End),
                     ) {
                         Text("清除配对并断开")
+                    }
+                }
+            }
+        }
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = HerdrColors.Surface),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "应用更新",
+                            color = HerdrColors.TextPrimary,
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        val statusSub = when (updateState) {
+                            AndroidUpdateState.Idle -> "当前版本 v${BuildConfig.VERSION_NAME}"
+                            AndroidUpdateState.Checking -> "正在检查 GitHub 最新版本..."
+                            AndroidUpdateState.UpToDate -> "当前已是最新版本 v${BuildConfig.VERSION_NAME}"
+                            is AndroidUpdateState.Available -> "发现新版本 v${updateState.info.version}"
+                            is AndroidUpdateState.Downloading -> {
+                                val pct = updateState.progress?.let { "${(it * 100).toInt()}%" } ?: "..."
+                                "正在下载 v${updateState.info.version} ($pct)"
+                            }
+                            is AndroidUpdateState.Error -> updateState.message
+                        }
+                        Text(
+                            text = statusSub,
+                            color = when (updateState) {
+                                is AndroidUpdateState.Available -> HerdrColors.Green
+                                is AndroidUpdateState.Error -> HerdrColors.Red
+                                else -> HerdrColors.TextSecondary
+                            },
+                            fontSize = 12.sp,
+                        )
+                    }
+                    when (updateState) {
+                        is AndroidUpdateState.Available -> {
+                            Button(onClick = onInstallUpdate) {
+                                Text("一键更新")
+                            }
+                        }
+                        is AndroidUpdateState.Downloading,
+                        AndroidUpdateState.Checking,
+                        -> {
+                            OutlinedButton(onClick = {}, enabled = false) {
+                                Text("处理中...")
+                            }
+                        }
+                        else -> {
+                            OutlinedButton(onClick = onCheckUpdate) {
+                                Text("检查更新")
+                            }
+                        }
                     }
                 }
             }

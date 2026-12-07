@@ -4,11 +4,17 @@ import android.content.Context
 import android.net.Uri
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.text.AnnotatedString
+import dev.termbridge.herdr.data.AndroidUpdateState
+import dev.termbridge.herdr.data.AppUpdater
 import dev.termbridge.herdr.data.EncodedImage
+import dev.termbridge.herdr.data.FileDownloader
 import dev.termbridge.herdr.data.ImageEncoder
 import dev.termbridge.herdr.data.PairingConfig
 import dev.termbridge.herdr.data.PairingStore
+import dev.termbridge.herdr.data.SavedRemoteFile
 import dev.termbridge.herdr.herdr.AnsiParser
+import dev.termbridge.herdr.herdr.DetectedFile
+import dev.termbridge.herdr.herdr.FilePathDetector
 import dev.termbridge.herdr.herdr.HerdrPane
 import dev.termbridge.herdr.herdr.HerdrRpcClient
 import dev.termbridge.herdr.herdr.HerdrSnapshot
@@ -59,7 +65,14 @@ data class PendingAttachment(
     val status: AttachmentStatus = AttachmentStatus.UPLOADING,
     val remotePath: String? = null,
     val error: String? = null,
+    val encoded: EncodedImage? = null,
 )
+
+sealed class RemoteDownloadState {
+    data class Downloading(val progress: Float?) : RemoteDownloadState()
+    data class Done(val saved: SavedRemoteFile) : RemoteDownloadState()
+    data class Failed(val error: String) : RemoteDownloadState()
+}
 
 data class PaneViewerState(
     val host: RemoteHost,
@@ -68,6 +81,8 @@ data class PaneViewerState(
     val historyLines: Int = 300,
     val compactMobile: Boolean = true,
     val mobileDocument: MobilePaneDocument = MobilePaneDocument(emptyList()),
+    val detectedFiles: List<DetectedFile> = emptyList(),
+    val downloads: Map<String, RemoteDownloadState> = emptyMap(),
     val content: AnnotatedString = AnnotatedString(""),
     val rawText: String = "",
     val revision: Long = -1L,
@@ -89,6 +104,7 @@ data class AppUiState(
     val snapshotError: String? = null,
     val paneViewer: PaneViewerState? = null,
     val queuedSharedImages: List<EncodedImage> = emptyList(),
+    val updateState: AndroidUpdateState = AndroidUpdateState.Idle,
 ) {
     val herdrHosts: List<RemoteHost>
         get() = discovery.hosts.filter { it.isHerdrTunnel }
@@ -130,6 +146,63 @@ class AppController(
         if (saved.isValid) {
             discoveryClient.connect(saved)
             startSnapshotPolling()
+        }
+        checkForUpdates(silent = true)
+    }
+
+    fun checkForUpdates(silent: Boolean = false) {
+        val current = _uiState.value.updateState
+        if (current is AndroidUpdateState.Checking || current is AndroidUpdateState.Downloading) return
+        if (!silent) {
+            _uiState.update { it.copy(updateState = AndroidUpdateState.Checking) }
+        }
+        scope.launch(Dispatchers.IO) {
+            try {
+                val info = AppUpdater.checkLatestRelease()
+                _uiState.update {
+                    it.copy(
+                        updateState = when {
+                            info != null -> AndroidUpdateState.Available(info)
+                            silent -> it.updateState
+                            else -> AndroidUpdateState.UpToDate
+                        }
+                    )
+                }
+            } catch (e: Exception) {
+                if (!silent) {
+                    _uiState.update {
+                        it.copy(updateState = AndroidUpdateState.Error(e.message ?: "检查更新失败"))
+                    }
+                }
+            }
+        }
+    }
+
+    fun downloadAndInstallUpdate(context: Context, onNeedsPermission: () -> Unit) {
+        val avail = _uiState.value.updateState as? AndroidUpdateState.Available ?: return
+        val info = avail.info
+        _uiState.update { it.copy(updateState = AndroidUpdateState.Downloading(info, null)) }
+        scope.launch(Dispatchers.IO) {
+            try {
+                val apkFile = AppUpdater.downloadApk(context.applicationContext, info) { progress ->
+                    _uiState.update { s ->
+                        if (s.updateState is AndroidUpdateState.Downloading) {
+                            s.copy(updateState = AndroidUpdateState.Downloading(info, progress))
+                        } else s
+                    }
+                }
+                scope.launch(Dispatchers.Main) {
+                    _uiState.update { it.copy(updateState = AndroidUpdateState.Available(info)) }
+                    val launched = AppUpdater.launchInstall(context, apkFile)
+                    if (!launched) {
+                        onNeedsPermission()
+                    }
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(updateState = AndroidUpdateState.Error(e.message ?: "下载更新失败"))
+                }
+            }
         }
     }
 
@@ -360,54 +433,153 @@ class AppController(
         }
     }
 
+    fun retryAttachment(attachmentId: String) {
+        val viewer = _uiState.value.paneViewer ?: return
+        val att = viewer.attachments.firstOrNull { it.id == attachmentId } ?: return
+        val encoded = att.encoded ?: return
+        _uiState.update { s ->
+            val v = s.paneViewer ?: return@update s
+            s.copy(
+                paneViewer = v.copy(
+                    attachments = v.attachments.map {
+                        if (it.id == attachmentId) it.copy(status = AttachmentStatus.UPLOADING, error = null) else it
+                    },
+                    error = null,
+                )
+            )
+        }
+        runAttachmentUpload(viewer.host.hostId, attachmentId, encoded)
+    }
+
+    fun downloadRemoteFile(context: Context, remotePath: String) {
+        val viewer = _uiState.value.paneViewer ?: return
+        val cleaned = remotePath.trim()
+        if (cleaned.isEmpty()) return
+        val current = viewer.downloads[cleaned]
+        if (current is RemoteDownloadState.Downloading) return
+
+        val hostId = viewer.host.hostId
+        _uiState.update { s ->
+            val v = s.paneViewer ?: return@update s
+            s.copy(
+                paneViewer = v.copy(
+                    downloads = v.downloads + (cleaned to RemoteDownloadState.Downloading(null))
+                )
+            )
+        }
+
+        scope.launch(Dispatchers.IO) {
+            var lastErr: Exception? = null
+            val tmpFile = java.io.File(context.cacheDir, "dl-${UUID.randomUUID().toString().take(8)}.tmp")
+            for (attempt in 0..1) {
+                try {
+                    val rpc = getOrCreateRpc(hostId)
+                    val meta = rpc.downloadFile(cleaned, tmpFile) { received, total ->
+                        val p = if (total > 0) (received.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
+                        _uiState.update { s ->
+                            val v = s.paneViewer ?: return@update s
+                            s.copy(
+                                paneViewer = v.copy(
+                                    downloads = v.downloads + (cleaned to RemoteDownloadState.Downloading(p))
+                                )
+                            )
+                        }
+                    }
+                    val saved = FileDownloader.publishToDownloads(context, tmpFile, meta.name, meta.mime)
+                    _uiState.update { s ->
+                        val v = s.paneViewer ?: return@update s
+                        s.copy(
+                            paneViewer = v.copy(
+                                downloads = v.downloads + (cleaned to RemoteDownloadState.Done(saved))
+                            )
+                        )
+                    }
+                    return@launch
+                } catch (e: Exception) {
+                    lastErr = e
+                    tmpFile.delete()
+                    resetRpcIfBroken(hostId)
+                    if (attempt == 0) delay(400)
+                }
+            }
+            _uiState.update { s ->
+                val v = s.paneViewer ?: return@update s
+                s.copy(
+                    paneViewer = v.copy(
+                        downloads = v.downloads + (cleaned to RemoteDownloadState.Failed(lastErr?.message ?: "下载失败"))
+                    )
+                )
+            }
+        }
+    }
+
     private fun uploadEncodedImageToCurrentPane(hostId: String, encoded: EncodedImage) {
         val pending = PendingAttachment(
             displayName = encoded.displayName,
             thumbnail = encoded.thumbnail,
             status = AttachmentStatus.UPLOADING,
+            encoded = encoded,
         )
         _uiState.update { s ->
             val v = s.paneViewer ?: return@update s
             s.copy(paneViewer = v.copy(attachments = (v.attachments + pending).takeLast(6), error = null))
         }
+        runAttachmentUpload(hostId, pending.id, encoded)
+    }
 
+    private fun runAttachmentUpload(hostId: String, attachmentId: String, encoded: EncodedImage) {
         scope.launch(Dispatchers.IO) {
-            try {
-                val rpc = getOrCreateRpc(hostId)
-                val remotePath = rpc.uploadImage(encoded.bytes, encoded.mime, encoded.displayName)
-                _uiState.update { s ->
-                    val v = s.paneViewer ?: return@update s
-                    s.copy(
-                        paneViewer = v.copy(
-                            attachments = v.attachments.map { att ->
-                                if (att.id == pending.id) {
-                                    att.copy(status = AttachmentStatus.READY, remotePath = remotePath)
-                                } else {
-                                    att
+            var lastError: Exception? = null
+            for (attempt in 0..1) {
+                try {
+                    val rpc = getOrCreateRpc(hostId)
+                    val remotePath = rpc.uploadImage(encoded.bytes, encoded.mime, encoded.displayName)
+                    _uiState.update { s ->
+                        val v = s.paneViewer ?: return@update s
+                        s.copy(
+                            paneViewer = v.copy(
+                                attachments = v.attachments.map { att ->
+                                    if (att.id == attachmentId) {
+                                        att.copy(
+                                            status = AttachmentStatus.READY,
+                                            remotePath = remotePath,
+                                            error = null,
+                                            encoded = null,
+                                        )
+                                    } else {
+                                        att
+                                    }
                                 }
+                            )
+                        )
+                    }
+                    return@launch
+                } catch (e: Exception) {
+                    lastError = e
+                    resetRpcIfBroken(hostId)
+                    if (attempt == 0) {
+                        delay(450)
+                    }
+                }
+            }
+
+            _uiState.update { s ->
+                val v = s.paneViewer ?: return@update s
+                s.copy(
+                    paneViewer = v.copy(
+                        attachments = v.attachments.map { att ->
+                            if (att.id == attachmentId) {
+                                att.copy(
+                                    status = AttachmentStatus.FAILED,
+                                    error = lastError?.message ?: "上传失败",
+                                )
+                            } else {
+                                att
                             }
-                        )
+                        },
+                        error = "图片上传失败（点红色缩略图可重试）: ${lastError?.message ?: "隧道断开"}",
                     )
-                }
-            } catch (e: Exception) {
-                _uiState.update { s ->
-                    val v = s.paneViewer ?: return@update s
-                    s.copy(
-                        paneViewer = v.copy(
-                            attachments = v.attachments.map { att ->
-                                if (att.id == pending.id) {
-                                    att.copy(
-                                        status = AttachmentStatus.FAILED,
-                                        error = e.message ?: "上传失败",
-                                    )
-                                } else {
-                                    att
-                                }
-                            },
-                            error = "图片上传失败: ${e.message ?: "请确认 Mac 端已更新到最新 TermBridge Herdr.app"}",
-                        )
-                    )
-                }
+                )
             }
         }
     }
@@ -621,6 +793,7 @@ class AppController(
             }
             val annotated = AnsiParser.parse(cleaned)
             val mobileDoc = MobilePaneFormatter.format(cleaned)
+            val detectedFiles = FilePathDetector.detect(cleaned)
             _uiState.update { s ->
                 val v = s.paneViewer
                 if (v == null || v.pane.paneId != paneId || v.mode != mode) return@update s
@@ -628,6 +801,7 @@ class AppController(
                     paneViewer = v.copy(
                         content = annotated,
                         mobileDocument = mobileDoc,
+                        detectedFiles = detectedFiles,
                         rawText = cleaned,
                         revision = result.revision,
                         loading = false,

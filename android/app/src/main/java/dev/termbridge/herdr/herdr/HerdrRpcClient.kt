@@ -1,10 +1,12 @@
 package dev.termbridge.herdr.herdr
 
+import dev.termbridge.herdr.network.DownloadedFileMeta
 import dev.termbridge.herdr.network.HerdrTunnelClient
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -116,6 +118,12 @@ class HerdrRpcClient(
             throw IllegalStateException("远端未返回图片路径")
         }
     }
+
+    suspend fun downloadFile(
+        remotePath: String,
+        destFile: File,
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+    ): DownloadedFileMeta = tunnel.downloadFile(remotePath, destFile, onProgress = onProgress)
 
     fun close() {
         tunnel.close()

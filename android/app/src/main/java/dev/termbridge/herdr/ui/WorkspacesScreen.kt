@@ -36,6 +36,7 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -48,6 +49,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.termbridge.herdr.data.AndroidUpdateState
 import dev.termbridge.herdr.herdr.HerdrPane
 import dev.termbridge.herdr.herdr.HerdrWorkspace
 import dev.termbridge.herdr.network.ConnectionState
@@ -62,6 +64,7 @@ fun WorkspacesScreen(
     onOpenSettings: () -> Unit,
     onOpenPane: (HerdrPane) -> Unit,
     onClearSharedImages: () -> Unit,
+    onInstallUpdate: () -> Unit,
 ) {
     val relayDisplay = state.discovery.relayName.ifBlank {
         runCatching { URI(state.config.relayUrl).host }.getOrNull().orEmpty().ifBlank { "Relay" }
@@ -137,6 +140,70 @@ fun WorkspacesScreen(
         }
 
         HorizontalDivider(color = HerdrColors.Border)
+
+        when (val upd = state.updateState) {
+            is AndroidUpdateState.Available -> {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(HerdrColors.Green.copy(alpha = 0.14f))
+                        .clickable(onClick = onInstallUpdate)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "发现新版本 v${upd.info.version} · 点击一键下载更新",
+                        color = HerdrColors.Green,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = "更新",
+                        color = HerdrColors.Background,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(HerdrColors.Green)
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
+                }
+                HorizontalDivider(color = HerdrColors.Border)
+            }
+
+            is AndroidUpdateState.Downloading -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(HerdrColors.Surface)
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    val pct = upd.progress?.let { "${(it * 100).toInt()}%" } ?: "..."
+                    Text(
+                        text = "正在下载 v${upd.info.version} ($pct)",
+                        color = HerdrColors.Accent,
+                        fontSize = 12.sp,
+                    )
+                    if (upd.progress != null) {
+                        LinearProgressIndicator(
+                            progress = { upd.progress },
+                            color = HerdrColors.Accent,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            color = HerdrColors.Accent,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+                HorizontalDivider(color = HerdrColors.Border)
+            }
+
+            else -> Unit
+        }
 
         if (state.queuedSharedImages.isNotEmpty()) {
             Row(

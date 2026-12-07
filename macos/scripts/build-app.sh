@@ -11,7 +11,8 @@ REPO_ROOT="$(cd "$MACOS_DIR/.." && pwd)"
 DIST_DIR="$REPO_ROOT/dist"
 APP_NAME="TermBridge Herdr.app"
 APP_BUNDLE="$DIST_DIR/$APP_NAME"
-VERSION="${VERSION:-0.3.0}"
+GIT_TAG_VERSION="$(git -C "$REPO_ROOT" describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || true)"
+VERSION="${VERSION:-${GIT_TAG_VERSION:-0.7.0}}"
 
 echo "==> 1/4 Building Elixir OTP release (MIX_ENV=prod)..."
 (
