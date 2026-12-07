@@ -1,0 +1,299 @@
+defmodule TermbridgeRelay.Herdr.HostBridge do
+  @moduledoc """
+  Elixir Host daemon that connects outbound to a Termbridge Relay and exposes
+  the local Herdr Unix Domain Socket (`~/.config/herdr/herdr.sock`) as a raw
+  multiplexed byte-stream tunnel.
+
+  Remote computers running `LocalProxy` can point native `herdr` directly at
+  the tunneled socket via `HERDR_SOCKET_PATH`, getting the full native Herdr
+  TUI across NAT without SSH port forwarding.
+  """
+
+  use GenServer
+  require Logger
+
+  alias TermbridgeRelay.Herdr.UnixStream
+  alias TermbridgeRelay.Protocol.{Auth, Frame}
+  alias TermbridgeRelay.Settings
+  alias TermbridgeRelay.Transport.RelayClient
+
+  @unix_connect_timeout_ms 5_000
+
+  def start_link(opts \\ []) do
+    GenServer.start_link(__MODULE__, opts)
+  end
+
+  @spec status(pid()) :: map()
+  def status(pid) when is_pid(pid) do
+    GenServer.call(pid, :status)
+  end
+
+  @impl true
+  def init(opts) do
+    relay_url = Settings.resolve_relay_url(opts)
+    secret = Settings.resolve_secret(opts)
+    tls_pin = Settings.resolve_tls_pin(opts)
+    host_id = Settings.resolve_host_id(opts)
+    host_name = Settings.resolve_host_name(opts)
+    herdr_socket = Settings.resolve_herdr_socket(opts)
+    reconnect? = Keyword.get(opts, :reconnect, true)
+    notify = Keyword.get(opts, :notify)
+
+    hello = %{
+      "t" => "hello",
+      "role" => "host",
+      "hostId" => host_id,
+      "name" => host_name,
+      "wantsTopology" => false,
+      "replaceExisting" => Keyword.get(opts, :replace_existing, true),
+      "hostInstanceId" => Auth.random_uuid()
+    }
+
+    {:ok, relay_pid} =
+      RelayClient.start_link(
+        relay_url: relay_url,
+        secret: secret,
+        tls_pin: tls_pin,
+        hello: hello,
+        owner: self(),
+        reconnect: reconnect?
+      )
+
+    {:ok,
+     %{
+       relay_url: relay_url,
+       host_id: host_id,
+       host_name: host_name,
+       herdr_socket: herdr_socket,
+       relay_pid: relay_pid,
+       connected: false,
+       notify: notify,
+       streams: %{},
+       monitors: %{}
+     }}
+  end
+
+  @impl true
+  def handle_call(:status, _from, state) do
+    {:reply,
+     %{
+       connected: state.connected,
+       host_id: state.host_id,
+       host_name: state.host_name,
+       relay_url: state.relay_url,
+       herdr_socket: state.herdr_socket,
+       active_streams: map_size(state.streams)
+     }, state}
+  end
+
+  @impl true
+  def handle_info({:relay_connected, pid}, %{relay_pid: pid} = state) do
+    Logger.info(
+      "[herdr-host] online as #{state.host_id} (#{state.host_name}) -> #{state.relay_url} (socket=#{state.herdr_socket})"
+    )
+
+    if state.notify, do: send(state.notify, {:herdr_host_ready, self(), state.host_id})
+    {:noreply, %{state | connected: true}}
+  end
+
+  def handle_info({:relay_disconnected, pid, reason}, %{relay_pid: pid} = state) do
+    Logger.warning("[herdr-host] relay disconnected: #{inspect(reason)}")
+    state = close_all_streams(state)
+    {:noreply, %{state | connected: false}}
+  end
+
+  def handle_info({:relay_frame, pid, envelope}, %{relay_pid: pid} = state) do
+    case Frame.decode_envelope(envelope) do
+      {:ok, 0, _control_plane} ->
+        {:noreply, state}
+
+      {:ok, client_id, raw_frame} ->
+        {:noreply, handle_client_frame(client_id, raw_frame, state)}
+
+      {:error, _reason} ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:unix_data, {client_id, stream_id}, data}, state) do
+    if Map.has_key?(state.streams, {client_id, stream_id}) do
+      frame = Frame.encode_envelope(client_id, Frame.encode_stream_data(stream_id, data))
+      RelayClient.send_binary(state.relay_pid, frame)
+    end
+
+    {:noreply, state}
+  end
+
+  def handle_info({:unix_eof, {client_id, stream_id} = key}, state) do
+    if Map.has_key?(state.streams, key) do
+      frame = Frame.encode_envelope(client_id, Frame.encode_stream_half_close(stream_id))
+      RelayClient.send_binary(state.relay_pid, frame)
+    end
+
+    {:noreply, state}
+  end
+
+  def handle_info({:unix_closed, {client_id, stream_id} = key}, state) do
+    case Map.pop(state.streams, key) do
+      {nil, _} ->
+        {:noreply, state}
+
+      {_worker_pid, streams} ->
+        frame = Frame.encode_envelope(client_id, Frame.encode_stream_close(stream_id))
+        RelayClient.send_binary(state.relay_pid, frame)
+        {:noreply, %{state | streams: streams}}
+    end
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
+    case Map.pop(state.monitors, ref) do
+      {nil, _} ->
+        {:noreply, state}
+
+      {{client_id, stream_id} = key, monitors} ->
+        state = %{state | monitors: monitors}
+
+        case Map.pop(state.streams, key) do
+          {nil, _} ->
+            {:noreply, state}
+
+          {_worker_pid, streams} ->
+            if reason != :normal do
+              frame = Frame.encode_envelope(client_id, Frame.encode_stream_close(stream_id))
+              RelayClient.send_binary(state.relay_pid, frame)
+            end
+
+            {:noreply, %{state | streams: streams}}
+        end
+    end
+  end
+
+  def handle_info(_other, state), do: {:noreply, state}
+
+  @impl true
+  def terminate(_reason, state) do
+    _ = close_all_streams(state)
+    if state.relay_pid, do: RelayClient.close(state.relay_pid)
+    :ok
+  end
+
+  # --- Client Frame Handling ---
+
+  defp handle_client_frame(client_id, raw_frame, state) do
+    case Frame.decode_frame(raw_frame) do
+      {:ok, {:stream_open, stream_id, "herdr"}} ->
+        open_herdr_stream(client_id, stream_id, state)
+
+      {:ok, {:stream_open, stream_id, other}} ->
+        send_stream_error(state, client_id, stream_id, "unsupported tunnel target: #{other}")
+        state
+
+      {:ok, {:stream_data, stream_id, data}} ->
+        case Map.get(state.streams, {client_id, stream_id}) do
+          nil ->
+            state
+
+          worker_pid ->
+            UnixStream.write(worker_pid, data)
+            state
+        end
+
+      {:ok, {:stream_half_close, stream_id}} ->
+        case Map.get(state.streams, {client_id, stream_id}) do
+          nil -> :ok
+          worker_pid -> UnixStream.half_close(worker_pid)
+        end
+
+        state
+
+      {:ok, {:stream_close, stream_id}} ->
+        close_stream(state, {client_id, stream_id})
+
+      {:ok, {:control, %{"t" => "client_disconnect"}}} ->
+        close_client_streams(state, client_id)
+
+      {:ok, {:control, %{"t" => "client_connect"}}} ->
+        state
+
+      {:ok, {:control, %{"t" => "session_list"}}} ->
+        # Graceful no-op response if a standard Termbridge UI client queries sessions.
+        reply =
+          Frame.encode_envelope(
+            client_id,
+            Frame.encode_control(%{"t" => "session_list_result", "sessions" => []})
+          )
+
+        RelayClient.send_binary(state.relay_pid, reply)
+        state
+
+      _ ->
+        state
+    end
+  end
+
+  defp open_herdr_stream(client_id, stream_id, state) do
+    key = {client_id, stream_id}
+    state = close_stream(state, key)
+    socket_path = String.to_charlist(state.herdr_socket)
+
+    case :gen_tcp.connect(
+           {:local, socket_path},
+           0,
+           [:binary, active: false, exit_on_close: false],
+           @unix_connect_timeout_ms
+         ) do
+      {:ok, socket} ->
+        {:ok, worker_pid} =
+          UnixStream.start_link(socket: socket, owner: self(), stream_key: key)
+
+        :ok = :gen_tcp.controlling_process(socket, worker_pid)
+        UnixStream.activate(worker_pid)
+        ref = Process.monitor(worker_pid)
+
+        %{
+          state
+          | streams: Map.put(state.streams, key, worker_pid),
+            monitors: Map.put(state.monitors, ref, key)
+        }
+
+      {:error, reason} ->
+        send_stream_error(
+          state,
+          client_id,
+          stream_id,
+          "cannot connect to Herdr socket #{state.herdr_socket}: #{inspect(reason)}"
+        )
+
+        state
+    end
+  end
+
+  defp send_stream_error(state, client_id, stream_id, message) do
+    frame = Frame.encode_envelope(client_id, Frame.encode_stream_error(stream_id, message))
+    RelayClient.send_binary(state.relay_pid, frame)
+  end
+
+  defp close_stream(state, key) do
+    case Map.pop(state.streams, key) do
+      {nil, _} ->
+        state
+
+      {worker_pid, streams} ->
+        UnixStream.close(worker_pid)
+        %{state | streams: streams}
+    end
+  end
+
+  defp close_client_streams(state, client_id) do
+    {to_close, keep} =
+      Enum.split_with(state.streams, fn {{cid, _sid}, _pid} -> cid == client_id end)
+
+    Enum.each(to_close, fn {_key, pid} -> UnixStream.close(pid) end)
+    %{state | streams: Map.new(keep)}
+  end
+
+  defp close_all_streams(state) do
+    Enum.each(state.streams, fn {_key, pid} -> UnixStream.close(pid) end)
+    %{state | streams: %{}, monitors: %{}}
+  end
+end

@@ -17,6 +17,12 @@ defmodule TermbridgeRelay.Protocol.Frame do
   @type_pty_out 1
   @type_pty_in 2
   @type_pty_resize 3
+  # Raw bidirectional byte-stream tunnel frames (transparent to Relay).
+  @type_stream_open 16
+  @type_stream_data 17
+  @type_stream_close 18
+  @type_stream_error 19
+  @type_stream_half_close 20
 
   @uuid_regex ~r/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/i
 
@@ -25,6 +31,11 @@ defmodule TermbridgeRelay.Protocol.Frame do
           | {:pty_out, non_neg_integer(), binary()}
           | {:pty_in, non_neg_integer(), binary()}
           | {:pty_resize, non_neg_integer(), non_neg_integer(), non_neg_integer()}
+          | {:stream_open, non_neg_integer(), binary()}
+          | {:stream_data, non_neg_integer(), binary()}
+          | {:stream_close, non_neg_integer()}
+          | {:stream_error, non_neg_integer(), binary()}
+          | {:stream_half_close, non_neg_integer()}
 
   @spec encode_control(map()) :: binary()
   def encode_control(msg) when is_map(msg) do
@@ -45,6 +56,34 @@ defmodule TermbridgeRelay.Protocol.Frame do
   @spec encode_pty_resize(non_neg_integer(), non_neg_integer(), non_neg_integer()) :: binary()
   def encode_pty_resize(sid, cols, rows) do
     <<@type_pty_resize, sid::unsigned-big-16, cols::unsigned-big-16, rows::unsigned-big-16>>
+  end
+
+  @spec encode_stream_open(non_neg_integer(), binary()) :: binary()
+  def encode_stream_open(stream_id, target)
+      when is_integer(stream_id) and stream_id >= 0 and is_binary(target) do
+    <<@type_stream_open, stream_id::unsigned-big-32, target::binary>>
+  end
+
+  @spec encode_stream_data(non_neg_integer(), binary()) :: binary()
+  def encode_stream_data(stream_id, data)
+      when is_integer(stream_id) and stream_id >= 0 and is_binary(data) do
+    <<@type_stream_data, stream_id::unsigned-big-32, data::binary>>
+  end
+
+  @spec encode_stream_close(non_neg_integer()) :: binary()
+  def encode_stream_close(stream_id) when is_integer(stream_id) and stream_id >= 0 do
+    <<@type_stream_close, stream_id::unsigned-big-32>>
+  end
+
+  @spec encode_stream_error(non_neg_integer(), binary()) :: binary()
+  def encode_stream_error(stream_id, reason)
+      when is_integer(stream_id) and stream_id >= 0 and is_binary(reason) do
+    <<@type_stream_error, stream_id::unsigned-big-32, reason::binary>>
+  end
+
+  @spec encode_stream_half_close(non_neg_integer()) :: binary()
+  def encode_stream_half_close(stream_id) when is_integer(stream_id) and stream_id >= 0 do
+    <<@type_stream_half_close, stream_id::unsigned-big-32>>
   end
 
   @spec decode_frame(binary()) :: {:ok, frame()} | {:error, String.t()}
@@ -68,6 +107,26 @@ defmodule TermbridgeRelay.Protocol.Frame do
         <<@type_pty_resize, sid::unsigned-big-16, cols::unsigned-big-16, rows::unsigned-big-16>>
       ) do
     {:ok, {:pty_resize, sid, cols, rows}}
+  end
+
+  def decode_frame(<<@type_stream_open, stream_id::unsigned-big-32, target::binary>>) do
+    {:ok, {:stream_open, stream_id, target}}
+  end
+
+  def decode_frame(<<@type_stream_data, stream_id::unsigned-big-32, data::binary>>) do
+    {:ok, {:stream_data, stream_id, data}}
+  end
+
+  def decode_frame(<<@type_stream_close, stream_id::unsigned-big-32>>) do
+    {:ok, {:stream_close, stream_id}}
+  end
+
+  def decode_frame(<<@type_stream_error, stream_id::unsigned-big-32, reason::binary>>) do
+    {:ok, {:stream_error, stream_id, reason}}
+  end
+
+  def decode_frame(<<@type_stream_half_close, stream_id::unsigned-big-32>>) do
+    {:ok, {:stream_half_close, stream_id}}
   end
 
   def decode_frame(<<type::8, _::binary>>) do

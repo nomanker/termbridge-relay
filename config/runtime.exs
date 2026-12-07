@@ -26,6 +26,14 @@ parse_bool = fn env_var, default ->
 end
 
 if config_env() != :test do
+  mode =
+    case System.get_env("TB_MODE") do
+      "host" -> :host
+      "herdr_proxy" -> :herdr_proxy
+      "herdr" -> :herdr_proxy
+      _ -> :relay
+    end
+
   tenant_mode =
     case System.get_env("TB_TENANT_MODE") do
       "managed" -> :managed
@@ -68,6 +76,7 @@ if config_env() != :test do
     end
 
   config :termbridge_relay,
+    mode: mode,
     bind: System.get_env("TB_RELAY_BIND") || "0.0.0.0",
     port: parse_int.("PORT", 7400),
     tenant_mode: tenant_mode,

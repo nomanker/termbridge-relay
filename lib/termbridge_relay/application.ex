@@ -8,17 +8,35 @@ defmodule TermbridgeRelay.Application do
 
   @impl true
   def start(_type, _args) do
+    mode = Application.get_env(:termbridge_relay, :mode, :relay)
+
     children =
-      [
-        {Registry, keys: :unique, name: TermbridgeRelay.RoomRegistry},
-        {DynamicSupervisor, strategy: :one_for_one, name: TermbridgeRelay.RoomSupervisor},
-        TermbridgeRelay.Tenants.Store
-      ] ++ maybe_server_child()
+      case mode do
+        :host ->
+          [TermbridgeRelay.Herdr.HostBridge]
+
+        :herdr_proxy ->
+          proxy_opts =
+            [
+              host_id: System.get_env("TB_TARGET_HOST") || "",
+              socket_path: System.get_env("TB_LISTEN_SOCKET")
+            ]
+            |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+
+          [{TermbridgeRelay.Herdr.LocalProxy, proxy_opts}]
+
+        _ ->
+          [
+            {Registry, keys: :unique, name: TermbridgeRelay.RoomRegistry},
+            {DynamicSupervisor, strategy: :one_for_one, name: TermbridgeRelay.RoomSupervisor},
+            TermbridgeRelay.Tenants.Store
+          ] ++ maybe_server_child()
+      end
 
     opts = [strategy: :one_for_one, name: TermbridgeRelay.Supervisor]
     result = Supervisor.start_link(children, opts)
 
-    if Config.start_server?() do
+    if mode == :relay and Config.start_server?() do
       scheme = if Config.tls(), do: "wss", else: "ws"
 
       Logger.info(

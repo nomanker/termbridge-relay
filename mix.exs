@@ -35,7 +35,7 @@ defmodule TermbridgeRelay.MixProject do
       {:msgpax, "~> 2.4"},
       {:jason, "~> 1.4"},
       {:telemetry, "~> 1.3"},
-      {:mint_web_socket, "~> 1.0", only: :test}
+      {:mint_web_socket, "~> 1.0"}
     ]
   end
 end

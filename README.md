@@ -51,6 +51,34 @@ mix run --no-halt
    ```
    Or set `TB_HOSTED_CLOUDFLARE_RELAY=wss://relay.example.com` and use standard `tb` pairing codes (`tb1_...`).
 
+## Native Remote Herdr Tunnel (Computer B -> Relay -> Computer A)
+
+You can use the **native `herdr` client** on Computer B to attach directly to Computer A's Herdr server through your Relay (NAT-friendly, no SSH port forwarding, preserves native Herdr workspaces/tabs/splits/shortcuts):
+
+### On Computer A (where Herdr runs)
+
+Reads `middle`, `secret`, `tlsPin` automatically from `~/.termbridge/settings.json` (or pass `--relay`, `--secret`, `--pin`):
+
+```bash
+mix tb.host --host-id mac-home --name "Home Mac"
+```
+
+### On Computer B (remote Mac/Linux with `herdr` installed)
+
+1. Open the local Unix socket tunnel to `mac-home`:
+   ```bash
+   mix tb.herdr --host mac-home --socket /tmp/mac-home.sock
+   ```
+   *(If Computer B doesn't have `~/.termbridge/settings.json` configured, pass `--relay "wss://<server>:8001/r/<roomId>" --secret "<secret>" --pin "<tlsPin>"`.)*
+
+2. Launch native `herdr` against that tunneled socket:
+   ```bash
+   HERDR_SOCKET_PATH=/tmp/mac-home.sock herdr
+   ```
+   Every `herdr` subcommand works over the tunnel too (`herdr status`, `herdr api snapshot`, etc.).
+
+*(OTP Release binaries also support `TB_MODE=host` and `TB_MODE=herdr_proxy` with `TB_TARGET_HOST` / `TB_LISTEN_SOCKET`.)*
+
 ## Admin API (`/admin/*`)
 
 Enabled only when `TB_ADMIN_TOKEN` is set (`Authorization: Bearer <TB_ADMIN_TOKEN>`):
