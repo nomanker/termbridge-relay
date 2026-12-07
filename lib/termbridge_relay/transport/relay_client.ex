@@ -178,6 +178,11 @@ defmodule TermbridgeRelay.Transport.RelayClient do
 
   defp handle_ws_frame({:pong, _payload}, state), do: {:ok, state}
 
+  defp handle_ws_frame({:close, 4007, reason}, state) do
+    # Explicitly replaced by a newer host registration: do not fight in a reconnect loop.
+    {:disconnect, {:replaced, reason}, %{state | reconnect?: false}}
+  end
+
   defp handle_ws_frame({:close, code, reason}, state) do
     {:disconnect, {:remote_close, code, reason}, state}
   end

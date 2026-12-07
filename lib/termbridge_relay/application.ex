@@ -36,6 +36,10 @@ defmodule TermbridgeRelay.Application do
           ] ++ maybe_server_child()
       end
 
+    if System.get_env("TB_EXIT_ON_STDIN_EOF") == "1" do
+      spawn(fn -> watch_stdin_eof() end)
+    end
+
     opts = [strategy: :one_for_one, name: TermbridgeRelay.Supervisor]
     result = Supervisor.start_link(children, opts)
 
@@ -87,5 +91,13 @@ defmodule TermbridgeRelay.Application do
       end
 
     {Bandit, opts}
+  end
+
+  defp watch_stdin_eof do
+    case IO.binread(:stdio, 1) do
+      :eof -> System.halt(0)
+      {:error, _} -> System.halt(0)
+      _ -> watch_stdin_eof()
+    end
   end
 end

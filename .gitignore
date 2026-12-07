@@ -13,4 +13,6 @@ erl_crash.dump
 /dist/
 /macos/.build/
 /macos/.swiftpm/
+.DS_Store
+
 

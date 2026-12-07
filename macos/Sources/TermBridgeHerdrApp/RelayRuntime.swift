@@ -28,7 +28,9 @@ final class RelayRuntime: ObservableObject {
     @Published var launchAtLogin: Bool = false
 
     private var monitorProcess: Process?
+    private var monitorStdinPipe: Pipe?
     private var hostProcess: Process?
+    private var hostStdinPipe: Pipe?
     private var herdrCheckTimer: Timer?
     private var stdoutBuffer = Data()
 
@@ -199,10 +201,14 @@ final class RelayRuntime: ObservableObject {
 
         let proc = Process()
         proc.executableURL = binDir.appendingPathComponent("tb-monitor")
-        proc.environment = relayEnvironment()
+        var env = relayEnvironment()
+        env["TB_EXIT_ON_STDIN_EOF"] = "1"
+        proc.environment = env
 
+        let inPipe = Pipe()
         let outPipe = Pipe()
         let errPipe = Pipe()
+        proc.standardInput = inPipe
         proc.standardOutput = outPipe
         proc.standardError = errPipe
 
@@ -228,12 +234,15 @@ final class RelayRuntime: ObservableObject {
         do {
             try proc.run()
             monitorProcess = proc
+            monitorStdinPipe = inPipe
         } catch {
             connectionState = .disconnected("启动失败：\(error.localizedDescription)")
         }
     }
 
     private func stopMonitor() {
+        try? monitorStdinPipe?.fileHandleForWriting.close()
+        monitorStdinPipe = nil
         if let proc = monitorProcess {
             monitorProcess = nil
             if proc.isRunning { proc.terminate() }
@@ -259,9 +268,12 @@ final class RelayRuntime: ObservableObject {
         env["TB_HOST_ID"] = config.hostID
         env["TB_HOST_NAME"] = config.hostName
         env["TB_HERDR_SOCKET"] = localHerdrSocketPath
+        env["TB_EXIT_ON_STDIN_EOF"] = "1"
         proc.environment = env
 
+        let inPipe = Pipe()
         let errPipe = Pipe()
+        proc.standardInput = inPipe
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = errPipe
 
@@ -269,6 +281,7 @@ final class RelayRuntime: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, self.hostProcess === p else { return }
                 self.hostProcess = nil
+                self.hostStdinPipe = nil
                 self.hostSharingActive = false
             }
         }
@@ -276,6 +289,7 @@ final class RelayRuntime: ObservableObject {
         do {
             try proc.run()
             hostProcess = proc
+            hostStdinPipe = inPipe
             hostSharingActive = true
         } catch {
             lastError = "启动本机共享失败：\(error.localizedDescription)"
@@ -284,6 +298,8 @@ final class RelayRuntime: ObservableObject {
     }
 
     private func stopHostBridge() {
+        try? hostStdinPipe?.fileHandleForWriting.close()
+        hostStdinPipe = nil
         if let proc = hostProcess {
             hostProcess = nil
             if proc.isRunning { proc.terminate() }
