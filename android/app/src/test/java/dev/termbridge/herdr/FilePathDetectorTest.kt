@@ -22,4 +22,18 @@ class FilePathDetectorTest {
         assertEquals("/Users/nomanker/.termbridge/uploads/herdr/img-1.jpg", files[1].remotePath)
         assertEquals("/Users/nomanker/workspace/demo/report.pdf", files[2].remotePath)
     }
+
+    @Test
+    fun attachesClickableLinkAnnotationsForFilesAndUrls() {
+        val raw = androidx.compose.ui.text.AnnotatedString(
+            "看图 /Users/dev/demo.png 或访问 https://github.com/nomanker/termbridge-relay。"
+        )
+        val annotated = FilePathDetector.attachClickableLinks(
+            source = raw,
+            onFileClick = {},
+            onUrlClick = {},
+        )
+        val links = annotated.getLinkAnnotations(0, annotated.length)
+        assertEquals(2, links.size)
+    }
 }

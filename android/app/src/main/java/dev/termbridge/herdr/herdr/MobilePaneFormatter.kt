@@ -132,7 +132,10 @@ object MobilePaneFormatter {
 
         return MobilePaneDocument(
             blocks = blocks,
-            footerHint = footerParts.joinToString(" · ").ifBlank { null },
+            footerHint = footerParts
+                .joinToString(" · ")
+                .replace(Regex("""\s{2,}"""), " · ")
+                .ifBlank { null },
         )
     }
 

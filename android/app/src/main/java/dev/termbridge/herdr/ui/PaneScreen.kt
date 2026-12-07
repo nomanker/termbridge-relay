@@ -2,6 +2,7 @@ package dev.termbridge.herdr.ui
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
@@ -75,6 +76,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
@@ -91,6 +93,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.termbridge.herdr.data.FileDownloader
+import dev.termbridge.herdr.herdr.FilePathDetector
 import dev.termbridge.herdr.herdr.PaneBlock
 
 private data class QuickKey(
@@ -142,6 +145,28 @@ fun PaneScreen(
     val coroutineScope = rememberCoroutineScope()
     var hasInitialScrolled by remember(viewer.pane.paneId) { mutableStateOf(false) }
     var showFilesSheet by remember { mutableStateOf(false) }
+
+    val currentFileClick by rememberUpdatedState<(String) -> Unit> { remotePath ->
+        val existing = viewer.downloads[remotePath]
+        if (existing is RemoteDownloadState.Done) {
+            if (!FileDownloader.openFile(context, existing.saved)) {
+                showFilesSheet = true
+            }
+        } else {
+            showFilesSheet = true
+            onDownloadFile(remotePath)
+        }
+    }
+
+    val currentUrlClick by rememberUpdatedState<(String) -> Unit> { url ->
+        runCatching {
+            context.startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }.onFailure {
+            Toast.makeText(context, "无法打开链接: $url", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     val receiveContentListener = remember(onAttachImageUris) {
         ReceiveContentListener { transferableContent ->
@@ -470,8 +495,15 @@ fun PaneScreen(
                                 }
 
                                 is PaneBlock.TextGroup -> {
+                                    val linkedText = remember(block.text) {
+                                        FilePathDetector.attachClickableLinks(
+                                            source = block.text,
+                                            onFileClick = { currentFileClick(it) },
+                                            onUrlClick = { currentUrlClick(it) },
+                                        )
+                                    }
                                     Text(
-                                        text = block.text,
+                                        text = linkedText,
                                         color = HerdrColors.TextPrimary,
                                         style = TextStyle(
                                             fontFamily = FontFamily.Monospace,
@@ -500,9 +532,16 @@ fun PaneScreen(
                         .padding(horizontal = 10.dp, vertical = 10.dp)
                 }
 
+                val linkedRaw = remember(viewer.content) {
+                    FilePathDetector.attachClickableLinks(
+                        source = viewer.content,
+                        onFileClick = { currentFileClick(it) },
+                        onUrlClick = { currentUrlClick(it) },
+                    )
+                }
                 SelectionContainer {
                     Text(
-                        text = viewer.content,
+                        text = linkedRaw,
                         color = HerdrColors.TextPrimary,
                         style = TextStyle(
                             fontFamily = FontFamily.Monospace,
