@@ -1,12 +1,19 @@
 package dev.termbridge.herdr.ui
 
+import android.content.Context
+import android.net.Uri
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.text.AnnotatedString
+import dev.termbridge.herdr.data.EncodedImage
+import dev.termbridge.herdr.data.ImageEncoder
 import dev.termbridge.herdr.data.PairingConfig
 import dev.termbridge.herdr.data.PairingStore
 import dev.termbridge.herdr.herdr.AnsiParser
 import dev.termbridge.herdr.herdr.HerdrPane
 import dev.termbridge.herdr.herdr.HerdrRpcClient
 import dev.termbridge.herdr.herdr.HerdrSnapshot
+import dev.termbridge.herdr.herdr.MobilePaneDocument
+import dev.termbridge.herdr.herdr.MobilePaneFormatter
 import dev.termbridge.herdr.network.ConnectionState
 import dev.termbridge.herdr.network.HerdrTunnelClient
 import dev.termbridge.herdr.network.RelayDiscoveryClient
@@ -26,6 +33,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.UUID
 
 enum class Screen {
     PAIRING,
@@ -38,10 +46,28 @@ enum class PaneReadMode {
     HISTORY,
 }
 
+enum class AttachmentStatus {
+    UPLOADING,
+    READY,
+    FAILED,
+}
+
+data class PendingAttachment(
+    val id: String = UUID.randomUUID().toString(),
+    val displayName: String,
+    val thumbnail: ImageBitmap?,
+    val status: AttachmentStatus = AttachmentStatus.UPLOADING,
+    val remotePath: String? = null,
+    val error: String? = null,
+)
+
 data class PaneViewerState(
     val host: RemoteHost,
     val pane: HerdrPane,
     val mode: PaneReadMode = PaneReadMode.LIVE,
+    val historyLines: Int = 300,
+    val compactMobile: Boolean = true,
+    val mobileDocument: MobilePaneDocument = MobilePaneDocument(emptyList()),
     val content: AnnotatedString = AnnotatedString(""),
     val rawText: String = "",
     val revision: Long = -1L,
@@ -49,7 +75,8 @@ data class PaneViewerState(
     val sending: Boolean = false,
     val error: String? = null,
     val wrapLines: Boolean = true,
-    val fontSizeSp: Float = 12.5f,
+    val fontSizeSp: Float = 13f,
+    val attachments: List<PendingAttachment> = emptyList(),
 )
 
 data class AppUiState(
@@ -61,6 +88,7 @@ data class AppUiState(
     val snapshotLoading: Boolean = false,
     val snapshotError: String? = null,
     val paneViewer: PaneViewerState? = null,
+    val queuedSharedImages: List<EncodedImage> = emptyList(),
 ) {
     val herdrHosts: List<RemoteHost>
         get() = discovery.hosts.filter { it.isHerdrTunnel }
@@ -176,9 +204,11 @@ class AppController(
 
     fun openPane(pane: HerdrPane) {
         val host = _uiState.value.selectedHost ?: return
+        val queued = _uiState.value.queuedSharedImages
         _uiState.update {
             it.copy(
                 screen = Screen.PANE,
+                queuedSharedImages = emptyList(),
                 paneViewer = PaneViewerState(
                     host = host,
                     pane = pane,
@@ -188,6 +218,11 @@ class AppController(
             )
         }
         startPanePolling(host.hostId, pane.paneId)
+        if (queued.isNotEmpty()) {
+            queued.forEach { encoded ->
+                uploadEncodedImageToCurrentPane(host.hostId, encoded)
+            }
+        }
     }
 
     fun closePane() {
@@ -201,13 +236,26 @@ class AppController(
         refreshSnapshotNow()
     }
 
+    fun clearQueuedSharedImages() {
+        _uiState.update { it.copy(queuedSharedImages = emptyList()) }
+    }
+
+    fun toggleCompactMobile() {
+        _uiState.update { state ->
+            val v = state.paneViewer ?: return@update state
+            state.copy(paneViewer = v.copy(compactMobile = !v.compactMobile))
+        }
+    }
+
     fun togglePaneMode() {
         val viewer = _uiState.value.paneViewer ?: return
         val nextMode = if (viewer.mode == PaneReadMode.LIVE) PaneReadMode.HISTORY else PaneReadMode.LIVE
+        val nextLines = if (nextMode == PaneReadMode.HISTORY) maxOf(viewer.historyLines, 800) else 300
         _uiState.update {
             it.copy(
                 paneViewer = viewer.copy(
                     mode = nextMode,
+                    historyLines = nextLines,
                     loading = true,
                     error = null,
                 )
@@ -216,17 +264,40 @@ class AppController(
         if (nextMode == PaneReadMode.HISTORY) {
             stopPanePolling()
             scope.launch(Dispatchers.IO) {
-                fetchPaneOnce(viewer.host.hostId, viewer.pane.paneId, PaneReadMode.HISTORY)
+                fetchPaneOnce(viewer.host.hostId, viewer.pane.paneId, PaneReadMode.HISTORY, nextLines)
             }
         } else {
             startPanePolling(viewer.host.hostId, viewer.pane.paneId)
         }
     }
 
+    fun loadMoreHistory() {
+        val viewer = _uiState.value.paneViewer ?: return
+        val nextLines = when {
+            viewer.historyLines < 800 -> 800
+            viewer.historyLines < 1600 -> 1600
+            else -> 3000
+        }
+        _uiState.update {
+            it.copy(
+                paneViewer = viewer.copy(
+                    mode = PaneReadMode.HISTORY,
+                    historyLines = nextLines,
+                    loading = true,
+                    error = null,
+                )
+            )
+        }
+        stopPanePolling()
+        scope.launch(Dispatchers.IO) {
+            fetchPaneOnce(viewer.host.hostId, viewer.pane.paneId, PaneReadMode.HISTORY, nextLines)
+        }
+    }
+
     fun refreshPaneNow() {
         val viewer = _uiState.value.paneViewer ?: return
         scope.launch(Dispatchers.IO) {
-            fetchPaneOnce(viewer.host.hostId, viewer.pane.paneId, viewer.mode)
+            fetchPaneOnce(viewer.host.hostId, viewer.pane.paneId, viewer.mode, viewer.historyLines)
         }
     }
 
@@ -240,22 +311,143 @@ class AppController(
     fun adjustFontSize(delta: Float) {
         _uiState.update { state ->
             val v = state.paneViewer ?: return@update state
-            val next = (v.fontSizeSp + delta).coerceIn(9f, 20f)
+            val next = (v.fontSizeSp + delta).coerceIn(9.5f, 20f)
             state.copy(paneViewer = v.copy(fontSizeSp = next))
         }
     }
 
-    fun sendText(text: String, pressEnter: Boolean = true) {
+    /**
+     * Accepts image URIs from any Android channel:
+     * 1. Gallery / Photo Picker
+     * 2. System Share Sheet (ACTION_SEND / ACTION_SEND_MULTIPLE)
+     * 3. Clipboard paste button
+     * 4. IME / Keyboard ReceiveContent paste
+     */
+    fun attachImageUris(context: Context, uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val resolver = context.applicationContext.contentResolver
+        scope.launch(Dispatchers.IO) {
+            val encodedList = uris.take(5).mapNotNull { uri ->
+                runCatching { ImageEncoder.encode(resolver, uri) }
+                    .onFailure { err ->
+                        _uiState.update { s ->
+                            s.paneViewer?.let {
+                                s.copy(paneViewer = it.copy(error = "读取图片失败: ${err.message}"))
+                            } ?: s
+                        }
+                    }
+                    .getOrNull()
+            }
+            if (encodedList.isEmpty()) return@launch
+
+            val viewer = _uiState.value.paneViewer
+            if (viewer != null && _uiState.value.screen == Screen.PANE) {
+                encodedList.forEach { encoded ->
+                    uploadEncodedImageToCurrentPane(viewer.host.hostId, encoded)
+                }
+            } else {
+                _uiState.update { s ->
+                    s.copy(queuedSharedImages = (s.queuedSharedImages + encodedList).take(5))
+                }
+            }
+        }
+    }
+
+    fun removeAttachment(attachmentId: String) {
+        _uiState.update { s ->
+            val v = s.paneViewer ?: return@update s
+            s.copy(paneViewer = v.copy(attachments = v.attachments.filterNot { it.id == attachmentId }))
+        }
+    }
+
+    private fun uploadEncodedImageToCurrentPane(hostId: String, encoded: EncodedImage) {
+        val pending = PendingAttachment(
+            displayName = encoded.displayName,
+            thumbnail = encoded.thumbnail,
+            status = AttachmentStatus.UPLOADING,
+        )
+        _uiState.update { s ->
+            val v = s.paneViewer ?: return@update s
+            s.copy(paneViewer = v.copy(attachments = (v.attachments + pending).takeLast(6), error = null))
+        }
+
+        scope.launch(Dispatchers.IO) {
+            try {
+                val rpc = getOrCreateRpc(hostId)
+                val remotePath = rpc.uploadImage(encoded.bytes, encoded.mime, encoded.displayName)
+                _uiState.update { s ->
+                    val v = s.paneViewer ?: return@update s
+                    s.copy(
+                        paneViewer = v.copy(
+                            attachments = v.attachments.map { att ->
+                                if (att.id == pending.id) {
+                                    att.copy(status = AttachmentStatus.READY, remotePath = remotePath)
+                                } else {
+                                    att
+                                }
+                            }
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update { s ->
+                    val v = s.paneViewer ?: return@update s
+                    s.copy(
+                        paneViewer = v.copy(
+                            attachments = v.attachments.map { att ->
+                                if (att.id == pending.id) {
+                                    att.copy(
+                                        status = AttachmentStatus.FAILED,
+                                        error = e.message ?: "上传失败",
+                                    )
+                                } else {
+                                    att
+                                }
+                            },
+                            error = "图片上传失败: ${e.message ?: "请确认 Mac 端已更新到最新 TermBridge Herdr.app"}",
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun sendComposerMessage(text: String, pressEnter: Boolean = true) {
         val viewer = _uiState.value.paneViewer ?: return
+        val readyAttachments = viewer.attachments.filter { it.status == AttachmentStatus.READY && !it.remotePath.isNullOrBlank() }
+        val uploadingCount = viewer.attachments.count { it.status == AttachmentStatus.UPLOADING }
+        if (uploadingCount > 0) {
+            _uiState.update { s ->
+                s.paneViewer?.let { s.copy(paneViewer = it.copy(error = "还有 $uploadingCount 张图片正在上传，请稍候 1 秒")) } ?: s
+            }
+            return
+        }
+
+        val pathsPart = readyAttachments.mapNotNull { it.remotePath }.joinToString(" ")
+        val finalPayload = when {
+            pathsPart.isNotEmpty() && text.isNotBlank() -> "$pathsPart\n$text"
+            pathsPart.isNotEmpty() -> pathsPart
+            else -> text
+        }
+
+        val sentIds = readyAttachments.map { it.id }.toSet()
         scope.launch(Dispatchers.IO) {
             _uiState.update { s ->
-                s.paneViewer?.let { s.copy(paneViewer = it.copy(sending = true, error = null)) } ?: s
+                s.paneViewer?.let {
+                    s.copy(
+                        paneViewer = it.copy(
+                            sending = true,
+                            error = null,
+                            attachments = it.attachments.filterNot { att -> att.id in sentIds },
+                        )
+                    )
+                } ?: s
             }
             try {
                 val rpc = getOrCreateRpc(viewer.host.hostId)
-                rpc.sendText(viewer.pane.paneId, text, pressEnter)
-                delay(120)
-                fetchPaneOnce(viewer.host.hostId, viewer.pane.paneId, viewer.mode)
+                rpc.sendText(viewer.pane.paneId, finalPayload, pressEnter)
+                delay(150)
+                fetchPaneOnce(viewer.host.hostId, viewer.pane.paneId, viewer.mode, viewer.historyLines)
             } catch (e: Exception) {
                 resetRpcIfBroken(viewer.host.hostId)
                 _uiState.update { s ->
@@ -279,7 +471,7 @@ class AppController(
                 val rpc = getOrCreateRpc(viewer.host.hostId)
                 rpc.sendKeys(viewer.pane.paneId, *keys)
                 delay(120)
-                fetchPaneOnce(viewer.host.hostId, viewer.pane.paneId, viewer.mode)
+                fetchPaneOnce(viewer.host.hostId, viewer.pane.paneId, viewer.mode, viewer.historyLines)
             } catch (e: Exception) {
                 resetRpcIfBroken(viewer.host.hostId)
                 _uiState.update { s ->
@@ -362,8 +554,9 @@ class AppController(
         panePollJob?.cancel()
         panePollJob = scope.launch(Dispatchers.IO) {
             while (isActive) {
-                fetchPaneOnce(hostId, paneId, PaneReadMode.LIVE)
-                delay(450)
+                val lines = _uiState.value.paneViewer?.historyLines ?: 300
+                fetchPaneOnce(hostId, paneId, PaneReadMode.LIVE, lines)
+                delay(550)
             }
         }
     }
@@ -406,12 +599,17 @@ class AppController(
         }
     }
 
-    private suspend fun fetchPaneOnce(hostId: String, paneId: String, mode: PaneReadMode) {
+    private suspend fun fetchPaneOnce(hostId: String, paneId: String, mode: PaneReadMode, lines: Int) {
         try {
             val rpc = getOrCreateRpc(hostId)
             val result = when (mode) {
-                PaneReadMode.LIVE -> rpc.readVisible(paneId)
-                PaneReadMode.HISTORY -> rpc.readRecent(paneId, lines = 200)
+                PaneReadMode.LIVE -> {
+                    // Prefer ANSI scrollback (returns 300 lines with colors on normal-screen panes
+                    // like agy/claude/shell); fallback cleanly to visible if needed.
+                    runCatching { rpc.readRecentAnsi(paneId, lines = lines) }
+                        .getOrElse { rpc.readVisible(paneId) }
+                }
+                PaneReadMode.HISTORY -> rpc.readRecent(paneId, lines = lines)
             }
             val cleaned = AnsiParser.trimTrailingBlankLines(result.text)
             val currentViewer = _uiState.value.paneViewer
@@ -422,12 +620,14 @@ class AppController(
                 return
             }
             val annotated = AnsiParser.parse(cleaned)
+            val mobileDoc = MobilePaneFormatter.format(cleaned)
             _uiState.update { s ->
                 val v = s.paneViewer
                 if (v == null || v.pane.paneId != paneId || v.mode != mode) return@update s
                 s.copy(
                     paneViewer = v.copy(
                         content = annotated,
+                        mobileDocument = mobileDoc,
                         rawText = cleaned,
                         revision = result.revision,
                         loading = false,

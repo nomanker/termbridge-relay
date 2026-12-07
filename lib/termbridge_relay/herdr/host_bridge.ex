@@ -13,6 +13,7 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
   require Logger
 
   alias TermbridgeRelay.Herdr.UnixStream
+  alias TermbridgeRelay.Herdr.UploadStream
   alias TermbridgeRelay.Protocol.{Auth, Frame}
   alias TermbridgeRelay.Settings
   alias TermbridgeRelay.Transport.RelayClient
@@ -189,6 +190,9 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
       {:ok, {:stream_open, stream_id, "herdr-client"}} ->
         open_unix_stream(client_id, stream_id, state.herdr_client_socket, state)
 
+      {:ok, {:stream_open, stream_id, "upload"}} ->
+        open_upload_stream(client_id, stream_id, state)
+
       {:ok, {:stream_open, stream_id, other}} ->
         send_stream_error(state, client_id, stream_id, "unsupported tunnel target: #{other}")
         state
@@ -274,6 +278,24 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
 
         state
     end
+  end
+
+  defp open_upload_stream(client_id, stream_id, state) do
+    key = {client_id, stream_id}
+    state = close_stream(state, key)
+
+    {:ok, worker_pid} =
+      UploadStream.start_link(owner: self(), stream_key: key)
+
+    ref = Process.monitor(worker_pid)
+    ack = Frame.encode_envelope(client_id, Frame.encode_stream_open_ok(stream_id))
+    RelayClient.send_binary(state.relay_pid, ack)
+
+    %{
+      state
+      | streams: Map.put(state.streams, key, worker_pid),
+        monitors: Map.put(state.monitors, ref, key)
+    }
   end
 
   defp derive_client_socket(api_socket_path) do

@@ -1,11 +1,15 @@
 package dev.termbridge.herdr
 
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import com.journeyapps.barcodescanner.ScanContract
@@ -27,15 +31,19 @@ class MainActivity : ComponentActivity() {
         handlePairingUri(raw)
     }
 
+    private val photoPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(5)
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            controller.attachImageUris(this, uris)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         controller = AppController(PairingStore(this))
 
-        intent?.dataString?.let { uri ->
-            if (uri.startsWith("termbridge://pair", ignoreCase = true)) {
-                handlePairingUri(uri)
-            }
-        }
+        handleIncomingIntent(intent)
 
         onBackPressedDispatcher.addCallback(
             this,
@@ -75,6 +83,7 @@ class MainActivity : ComponentActivity() {
                         onRefresh = { controller.refreshSnapshotNow() },
                         onOpenSettings = { controller.openPairingScreen() },
                         onOpenPane = { controller.openPane(it) },
+                        onClearSharedImages = { controller.clearQueuedSharedImages() },
                     )
 
                     Screen.PANE -> {
@@ -83,11 +92,20 @@ class MainActivity : ComponentActivity() {
                             PaneScreen(
                                 viewer = viewer,
                                 onBack = { controller.closePane() },
+                                onToggleCompactMobile = { controller.toggleCompactMobile() },
                                 onToggleMode = { controller.togglePaneMode() },
+                                onLoadMoreHistory = { controller.loadMoreHistory() },
                                 onToggleWrap = { controller.toggleWrapLines() },
                                 onAdjustFont = { controller.adjustFontSize(it) },
                                 onRefresh = { controller.refreshPaneNow() },
-                                onSendText = { text, enter -> controller.sendText(text, enter) },
+                                onPickImages = {
+                                    photoPickerLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                },
+                                onAttachImageUris = { uris -> controller.attachImageUris(this, uris) },
+                                onRemoveAttachment = { id -> controller.removeAttachment(id) },
+                                onSendMessage = { text, enter -> controller.sendComposerMessage(text, enter) },
                                 onSendKey = { key -> controller.sendKeys(key) },
                             )
                         } else {
@@ -101,17 +119,59 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        intent.dataString?.let { uri ->
-            if (uri.startsWith("termbridge://pair", ignoreCase = true)) {
-                handlePairingUri(uri)
-            }
-        }
+        setIntent(intent)
+        handleIncomingIntent(intent)
     }
 
     override fun onDestroy() {
         super.onDestroy()
         controller.destroy()
     }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        when (intent.action) {
+            Intent.ACTION_VIEW -> {
+                intent.dataString?.let { uri ->
+                    if (uri.startsWith("termbridge://pair", ignoreCase = true)) {
+                        handlePairingUri(uri)
+                    }
+                }
+            }
+
+            Intent.ACTION_SEND -> {
+                val uri = extractSingleStreamUri(intent)
+                if (uri != null) {
+                    controller.attachImageUris(this, listOf(uri))
+                    Toast.makeText(this, "已接收分享图片", Toast.LENGTH_SHORT).show()
+                }
+            }
+
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val uris = extractMultipleStreamUris(intent)
+                if (uris.isNotEmpty()) {
+                    controller.attachImageUris(this, uris)
+                    Toast.makeText(this, "已接收 ${uris.size} 张分享图片", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractSingleStreamUri(intent: Intent): Uri? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        }
+
+    @Suppress("DEPRECATION")
+    private fun extractMultipleStreamUris(intent: Intent): List<Uri> =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
+        } else {
+            intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
+        }
 
     private fun launchQrScanner() {
         val options = ScanOptions().apply {

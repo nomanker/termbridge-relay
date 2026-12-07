@@ -131,6 +131,64 @@ class HerdrTunnelClient(
         }
     }
 
+    /**
+     * Streams a verified image payload over `stream_open("upload")` to the remote
+     * Mac HostBridge, returning the NDJSON response line (`{"ok":true,"path":"..."}`).
+     */
+    suspend fun uploadImage(
+        headerJsonLine: String,
+        imageBytes: ByteArray,
+        timeoutMs: Long = 30_000L,
+    ): String {
+        if (closed) throw IllegalStateException("隧道已断开")
+        awaitReady(minOf(timeoutMs, 8_000L))
+        val ws = webSocket ?: throw IllegalStateException("WebSocket 不可用")
+
+        val streamId = nextStreamId.getAndIncrement()
+        val stream = PendingRpcStream()
+        pendingStreams[streamId] = stream
+
+        try {
+            if (!ws.send(Frame.encodeStreamOpen(streamId, "upload").toByteString())) {
+                throw IllegalStateException("发送 upload stream_open 失败")
+            }
+
+            withTimeout(minOf(timeoutMs, 6_000L)) {
+                stream.openDeferred.await()
+            }
+
+            val headerBytes = (if (headerJsonLine.endsWith("\n")) headerJsonLine else "$headerJsonLine\n")
+                .toByteArray(StandardCharsets.UTF_8)
+            if (!ws.send(Frame.encodeStreamData(streamId, headerBytes).toByteString())) {
+                throw IllegalStateException("发送上传元数据失败")
+            }
+
+            val chunkSize = 64 * 1024
+            var offset = 0
+            while (offset < imageBytes.size) {
+                val end = minOf(imageBytes.size, offset + chunkSize)
+                val slice = imageBytes.copyOfRange(offset, end)
+                if (!ws.send(Frame.encodeStreamData(streamId, slice).toByteString())) {
+                    throw IllegalStateException("发送图片分片失败")
+                }
+                offset = end
+            }
+
+            if (!ws.send(Frame.encodeStreamHalfClose(streamId).toByteString())) {
+                throw IllegalStateException("发送上传结束标记失败")
+            }
+
+            return withTimeout(timeoutMs) {
+                stream.responseDeferred.await()
+            }
+        } catch (e: TimeoutCancellationException) {
+            ws.send(Frame.encodeStreamClose(streamId).toByteString())
+            throw IllegalStateException("图片上传超时", e)
+        } finally {
+            pendingStreams.remove(streamId)
+        }
+    }
+
     fun close() {
         if (closed) return
         closed = true

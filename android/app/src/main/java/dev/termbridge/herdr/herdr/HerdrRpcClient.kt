@@ -36,7 +36,18 @@ class HerdrRpcClient(
         return HerdrParser.parsePaneRead(resp)
     }
 
-    suspend fun readRecent(paneId: String, lines: Int = 200): PaneReadResult {
+    suspend fun readRecentAnsi(paneId: String, lines: Int = 300): PaneReadResult {
+        val params = JSONObject()
+            .put("pane_id", paneId)
+            .put("source", "recent")
+            .put("format", "ansi")
+            .put("strip_ansi", false)
+            .put("lines", lines)
+        val resp = call("pane.read", params)
+        return HerdrParser.parsePaneRead(resp)
+    }
+
+    suspend fun readRecent(paneId: String, lines: Int = 600): PaneReadResult {
         val params = JSONObject()
             .put("pane_id", paneId)
             .put("source", "recent")
@@ -88,6 +99,21 @@ class HerdrRpcClient(
                     .put("keys", arr),
             )
             HerdrParser.checkOk(resp)
+        }
+    }
+
+    suspend fun uploadImage(bytes: ByteArray, mime: String, name: String): String {
+        val header = JSONObject()
+            .put("mime", mime)
+            .put("name", name)
+            .toString()
+        val rawLine = tunnel.uploadImage(header, bytes)
+        val resp = JSONObject(rawLine)
+        if (!resp.optBoolean("ok", false)) {
+            throw IllegalStateException(resp.optString("error").ifBlank { "远端保存图片失败" })
+        }
+        return resp.optString("path").ifBlank {
+            throw IllegalStateException("远端未返回图片路径")
         }
     }
 

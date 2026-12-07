@@ -61,6 +61,7 @@ fun WorkspacesScreen(
     onRefresh: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenPane: (HerdrPane) -> Unit,
+    onClearSharedImages: () -> Unit,
 ) {
     val relayDisplay = state.discovery.relayName.ifBlank {
         runCatching { URI(state.config.relayUrl).host }.getOrNull().orEmpty().ifBlank { "Relay" }
@@ -136,6 +137,32 @@ fun WorkspacesScreen(
         }
 
         HorizontalDivider(color = HerdrColors.Border)
+
+        if (state.queuedSharedImages.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(HerdrColors.Accent.copy(alpha = 0.16f))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "已收到 ${state.queuedSharedImages.size} 张待发送图片 — 点选任意窗口进入即可自动上传",
+                    color = HerdrColors.Accent,
+                    fontSize = 12.5.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = "取消",
+                    color = HerdrColors.TextSecondary,
+                    fontSize = 12.sp,
+                    modifier = Modifier
+                        .clickable(onClick = onClearSharedImages)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+            }
+            HorizontalDivider(color = HerdrColors.Border)
+        }
 
         // Online host switcher strip
         if (state.discovery.hosts.isNotEmpty()) {
