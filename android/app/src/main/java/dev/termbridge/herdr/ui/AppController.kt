@@ -425,7 +425,7 @@ class AppController(
 
         val pathsPart = readyAttachments.mapNotNull { it.remotePath }.joinToString(" ")
         val finalPayload = when {
-            pathsPart.isNotEmpty() && text.isNotBlank() -> "$pathsPart\n$text"
+            pathsPart.isNotEmpty() && text.isNotBlank() -> "$pathsPart $text"
             pathsPart.isNotEmpty() -> pathsPart
             else -> text
         }
