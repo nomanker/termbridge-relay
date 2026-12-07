@@ -17,10 +17,15 @@ defmodule TermbridgeRelay.AdminApiTest do
         startup_log: false
       )
 
+    Process.unlink(server_pid)
     {:ok, {_ip, port}} = ThousandIsland.listener_info(server_pid)
 
     on_exit(fn ->
-      if Process.alive?(server_pid), do: ThousandIsland.stop(server_pid)
+      try do
+        ThousandIsland.stop(server_pid)
+      catch
+        :exit, _ -> :ok
+      end
     end)
 
     {:ok, port: port}
