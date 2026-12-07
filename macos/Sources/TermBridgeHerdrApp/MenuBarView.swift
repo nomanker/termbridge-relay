@@ -3,6 +3,7 @@ import SwiftUI
 struct MenuBarView: View {
     @ObservedObject var runtime: RelayRuntime
     @State private var showingSettings = false
+    @State private var showingQRCode = false
     @State private var draftURL = ""
     @State private var draftSecret = ""
     @State private var draftPin = ""
@@ -71,6 +72,15 @@ struct MenuBarView: View {
 
             if showingSettings || !runtime.config.isConfigured {
                 settingsEditor
+            } else if showingQRCode, let uri = SettingsStore.buildPairingURI(config: runtime.config) {
+                Divider()
+                PairingQRCodePanel(
+                    pairingURI: uri,
+                    onCopy: { runtime.copyPairingLink() },
+                    onClose: { showingQRCode = false }
+                )
+                Divider()
+                footerSection
             } else {
                 Divider()
                 localSharingSection
@@ -269,11 +279,19 @@ struct MenuBarView: View {
 
     private var footerSection: some View {
         VStack(spacing: 8) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Button {
+                    showingQRCode.toggle()
+                } label: {
+                    Label("二维码", systemImage: "qrcode")
+                        .frame(maxWidth: .infinity)
+                }
+                .controlSize(.small)
+
                 Button {
                     runtime.copyPairingLink()
                 } label: {
-                    Label("复制配对链接", systemImage: "doc.on.doc")
+                    Label("复制链接", systemImage: "doc.on.doc")
                         .frame(maxWidth: .infinity)
                 }
                 .controlSize(.small)
