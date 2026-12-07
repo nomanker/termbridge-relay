@@ -77,7 +77,23 @@ mix tb.host --host-id mac-home --name "Home Mac"
    ```
    Every `herdr` subcommand works over the tunnel too (`herdr status`, `herdr api snapshot`, etc.).
 
-*(OTP Release binaries also support `TB_MODE=host` and `TB_MODE=herdr_proxy` with `TB_TARGET_HOST` / `TB_LISTEN_SOCKET`.)*
+### Standalone Binary Usage (No Elixir Needed!)
+
+Download the prebuilt archive for your platform (`macos-arm64`, `linux-x86_64`, or `linux-arm64`) from [GitHub Releases](https://github.com/nomanker/termbridge-relay/releases), extract it, and run directly:
+
+```bash
+# On Computer A (exposes local ~/.config/herdr/herdr.sock):
+./bin/tb-host --host-id mac-home --relay "wss://<server>:8001/r/<roomId>" --secret "<secret>" --pin "<tlsPin>"
+
+# On Computer B (one command: connects + launches native herdr + cleans up on exit!):
+./bin/tb-herdr --host mac-home --relay "wss://<server>:8001/r/<roomId>" --secret "<secret>" --pin "<tlsPin>" --exec
+
+# Or keep a persistent local Unix socket on Computer B:
+./bin/tb-herdr --host mac-home --socket /tmp/mac-home.sock
+HERDR_SOCKET_PATH=/tmp/mac-home.sock herdr
+```
+
+*(If `~/.termbridge/settings.json` already has `middle`, `secret`, `tlsPin`, you can omit `--relay`, `--secret`, and `--pin`.)*
 
 ## Admin API (`/admin/*`)
 

@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Standalone wrapper to run Termbridge Elixir Herdr Host without Elixir installed.
+# Reads defaults from ~/.termbridge/settings.json and ~/.config/herdr/herdr.sock.
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --relay)   export RELAY_URL="$2"; shift 2 ;;
+    --secret)  export TB_SECRET="$2"; shift 2 ;;
+    --pin)     export TB_TLS_PIN="$2"; shift 2 ;;
+    --host-id) export TB_HOST_ID="$2"; shift 2 ;;
+    --name)    export TB_HOST_NAME="$2"; shift 2 ;;
+    --socket)  export TB_HERDR_SOCKET="$2"; shift 2 ;;
+    -h|--help)
+      cat <<'HELP'
+Usage: tb-host [options]
+
+Expose this machine's local Herdr Unix socket over a Termbridge Relay.
+Defaults are loaded from ~/.termbridge/settings.json if flags are omitted.
+
+Options:
+  --relay <url>      Relay ws(s):// URL (or /r/<roomId>)
+  --secret <secret>  Relay password / room key
+  --pin <sha256>     TLS certificate SHA-256 fingerprint pin
+  --host-id <id>     Host ID to register under
+  --name <label>     Display name for this host
+  --socket <path>    Local Herdr Unix socket path (default: ~/.config/herdr/herdr.sock)
+HELP
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+export TB_MODE=host
+export RELEASE_DISTRIBUTION=none
+exec "$DIR/termbridge_relay" start

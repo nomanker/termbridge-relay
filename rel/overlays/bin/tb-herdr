@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Standalone wrapper to tunnel native `herdr` on this machine to a remote Host
+# over a Termbridge Relay — no Elixir installation required.
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+EXEC_HERDR=0
+SOCKET_PATH=""
+HOST_ID=""
+HERDR_ARGS=()
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --relay)  export RELAY_URL="$2"; shift 2 ;;
+    --secret) export TB_SECRET="$2"; shift 2 ;;
+    --pin)    export TB_TLS_PIN="$2"; shift 2 ;;
+    --host)   HOST_ID="$2"; export TB_TARGET_HOST="$2"; shift 2 ;;
+    --socket) SOCKET_PATH="$2"; shift 2 ;;
+    --exec)   EXEC_HERDR=1; shift ;;
+    --)       shift; HERDR_ARGS+=("$@"); break ;;
+    -h|--help)
+      cat <<'HELP'
+Usage: tb-herdr [options] [-- <herdr-args...>]
+
+Tunnel a local Unix Domain Socket through a Termbridge Relay to a remote Herdr Host.
+Defaults are loaded from ~/.termbridge/settings.json if flags are omitted.
+
+Options:
+  --host <id>        Target remote Host ID (optional if only one host is online)
+  --relay <url>      Relay ws(s):// URL (or /r/<roomId>)
+  --secret <secret>  Relay password / room key
+  --pin <sha256>     TLS certificate SHA-256 fingerprint pin
+  --socket <path>    Local Unix socket path (default: /tmp/tb-herdr-<host>.sock)
+  --exec             Start tunnel in background, launch native `herdr`, and clean up on exit
+
+Examples:
+  # One-shot: connect and open remote Herdr TUI directly
+  tb-herdr --host mac-home --exec
+
+  # One-shot: run a herdr subcommand against remote machine
+  tb-herdr --host mac-home --exec -- status
+
+  # Persistent local socket (use from any terminal)
+  tb-herdr --host mac-home --socket /tmp/mac-home.sock
+  HERDR_SOCKET_PATH=/tmp/mac-home.sock herdr
+HELP
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [ -z "$SOCKET_PATH" ]; then
+  SAFE_HOST="$(printf '%s' "${HOST_ID:-default}" | tr -cs 'A-Za-z0-9_-' '-')"
+  SOCKET_PATH="/tmp/tb-herdr-${SAFE_HOST}-$$.sock"
+fi
+
+export TB_MODE=herdr_proxy
+export TB_LISTEN_SOCKET="$SOCKET_PATH"
+export RELEASE_DISTRIBUTION=none
+
+if [ "$EXEC_HERDR" -eq 0 ]; then
+  echo "Starting Herdr tunnel at: $SOCKET_PATH"
+  echo "In another terminal run: HERDR_SOCKET_PATH=$SOCKET_PATH herdr"
+  exec "$DIR/termbridge_relay" start
+fi
+
+if ! command -v herdr >/dev/null 2>&1; then
+  echo "ERROR: 'herdr' command not found in PATH" >&2
+  exit 1
+fi
+
+LOG_FILE="$(mktemp /tmp/tb-herdr-proxy.XXXXXX.log)"
+"$DIR/termbridge_relay" start >"$LOG_FILE" 2>&1 &
+PROXY_PID=$!
+
+cleanup() {
+  kill "$PROXY_PID" 2>/dev/null || true
+  wait "$PROXY_PID" 2>/dev/null || true
+  rm -f "$SOCKET_PATH" "$LOG_FILE"
+}
+trap cleanup EXIT INT TERM
+
+READY=0
+for _ in $(seq 1 100); do
+  if ! kill -0 "$PROXY_PID" 2>/dev/null; then
+    cat "$LOG_FILE" >&2
+    exit 1
+  fi
+  if [ -S "$SOCKET_PATH" ] && grep -q "herdr-proxy] connected" "$LOG_FILE" 2>/dev/null; then
+    READY=1
+    break
+  fi
+  sleep 0.1
+done
+
+if [ "$READY" -ne 1 ]; then
+  echo "ERROR: Timed out waiting for Herdr tunnel to connect:" >&2
+  cat "$LOG_FILE" >&2
+  exit 1
+fi
+
+if [ "${#HERDR_ARGS[@]}" -gt 0 ]; then
+  HERDR_SOCKET_PATH="$SOCKET_PATH" herdr "${HERDR_ARGS[@]}"
+else
+  HERDR_SOCKET_PATH="$SOCKET_PATH" herdr
+fi

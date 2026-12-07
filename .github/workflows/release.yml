@@ -21,8 +21,13 @@ jobs:
       matrix:
         include:
           - os: ubuntu-22.04
+            platform: linux
             arch: x86_64
           - os: ubuntu-22.04-arm
+            platform: linux
+            arch: arm64
+          - os: macos-15
+            platform: macos
             arch: arm64
     runs-on: ${{ matrix.os }}
     steps:
@@ -48,12 +53,12 @@ jobs:
       - name: Package release tarball
         run: |
           mkdir -p dist
-          tar -czf "dist/termbridge-relay-linux-${{ matrix.arch }}.tar.gz" \
+          tar -czf "dist/termbridge-relay-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz" \
             -C _build/prod/rel/termbridge_relay .
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-linux-${{ matrix.arch }}
+          name: release-${{ matrix.platform }}-${{ matrix.arch }}
           path: dist/*.tar.gz
 
   publish:
