@@ -250,6 +250,9 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
         UnixStream.activate(worker_pid)
         ref = Process.monitor(worker_pid)
 
+        ack = Frame.encode_envelope(client_id, Frame.encode_stream_open_ok(stream_id))
+        RelayClient.send_binary(state.relay_pid, ack)
+
         %{
           state
           | streams: Map.put(state.streams, key, worker_pid),

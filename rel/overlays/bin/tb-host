@@ -40,4 +40,6 @@ done
 
 export TB_MODE=host
 export RELEASE_DISTRIBUTION=none
+export RELEASE_TMP="${RELEASE_TMP:-${TMPDIR:-/tmp}/tb-host-erl-$$}"
+mkdir -p "$RELEASE_TMP"
 exec "$DIR/termbridge_relay" start

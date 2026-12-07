@@ -17,4 +17,6 @@ done
 
 export TB_MODE=monitor
 export RELEASE_DISTRIBUTION=none
+export RELEASE_TMP="${RELEASE_TMP:-${TMPDIR:-/tmp}/tb-monitor-erl-$$}"
+mkdir -p "$RELEASE_TMP"
 exec "$DIR/termbridge_relay" start

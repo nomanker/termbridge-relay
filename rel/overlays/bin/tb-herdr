@@ -62,6 +62,8 @@ fi
 export TB_MODE=herdr_proxy
 export TB_LISTEN_SOCKET="$SOCKET_PATH"
 export RELEASE_DISTRIBUTION=none
+export RELEASE_TMP="${RELEASE_TMP:-${TMPDIR:-/tmp}/tb-herdr-erl-$$}"
+mkdir -p "$RELEASE_TMP"
 
 if [ "$EXEC_HERDR" -eq 0 ]; then
   echo "Starting Herdr tunnel at: $SOCKET_PATH"

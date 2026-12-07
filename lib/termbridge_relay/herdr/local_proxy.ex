@@ -90,6 +90,7 @@ defmodule TermbridgeRelay.Herdr.LocalProxy do
            notify: notify,
            next_stream_id: 1,
            streams: %{},
+           pending_acks: %{},
            monitors: %{}
          }}
 
@@ -136,12 +137,14 @@ defmodule TermbridgeRelay.Herdr.LocalProxy do
         RelayClient.send_binary(state.relay_pid, Frame.encode_stream_open(stream_id, "herdr"))
         UnixStream.activate(worker_pid)
         ref = Process.monitor(worker_pid)
+        ack_timer = Process.send_after(self(), {:stream_open_timeout, stream_id}, 4_000)
 
         {:noreply,
          %{
            state
            | next_stream_id: stream_id + 1,
              streams: Map.put(state.streams, stream_id, worker_pid),
+             pending_acks: Map.put(state.pending_acks, stream_id, ack_timer),
              monitors: Map.put(state.monitors, ref, stream_id)
          }}
 
@@ -179,9 +182,29 @@ defmodule TermbridgeRelay.Herdr.LocalProxy do
     end
   end
 
+  def handle_info({:stream_open_timeout, stream_id}, state) do
+    case Map.pop(state.pending_acks, stream_id) do
+      {nil, _} ->
+        {:noreply, state}
+
+      {_timer, pending_acks} ->
+        Logger.error(
+          "[herdr-proxy] target host did not acknowledge Herdr tunnel (is it running TermBridge Herdr Host instead of legacy Node Host?)"
+        )
+
+        state = %{state | pending_acks: pending_acks}
+        {:noreply, close_stream(state, stream_id)}
+    end
+  end
+
   def handle_info({:relay_frame, pid, raw_frame}, %{relay_pid: pid} = state) do
     case Frame.decode_frame(raw_frame) do
+      {:ok, {:stream_open_ok, stream_id}} ->
+        {:noreply, clear_pending_ack(state, stream_id)}
+
       {:ok, {:stream_data, stream_id, data}} ->
+        state = clear_pending_ack(state, stream_id)
+
         case Map.get(state.streams, stream_id) do
           nil -> :ok
           worker_pid -> UnixStream.write(worker_pid, data)
@@ -265,7 +288,20 @@ defmodule TermbridgeRelay.Herdr.LocalProxy do
     end
   end
 
+  defp clear_pending_ack(state, stream_id) do
+    case Map.pop(state.pending_acks, stream_id) do
+      {nil, _} ->
+        state
+
+      {timer, pending_acks} ->
+        Process.cancel_timer(timer)
+        %{state | pending_acks: pending_acks}
+    end
+  end
+
   defp close_stream(state, stream_id) do
+    state = clear_pending_ack(state, stream_id)
+
     case Map.pop(state.streams, stream_id) do
       {nil, _} ->
         state
@@ -277,8 +313,9 @@ defmodule TermbridgeRelay.Herdr.LocalProxy do
   end
 
   defp close_all_streams(state) do
+    Enum.each(state.pending_acks, fn {_sid, timer} -> Process.cancel_timer(timer) end)
     Enum.each(state.streams, fn {_sid, pid} -> UnixStream.close(pid) end)
-    %{state | streams: %{}, monitors: %{}}
+    %{state | streams: %{}, pending_acks: %{}, monitors: %{}}
   end
 
   defp default_listen_path(host_id) do

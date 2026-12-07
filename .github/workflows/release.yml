@@ -26,7 +26,7 @@ jobs:
           - os: ubuntu-22.04-arm
             platform: linux
             arch: arm64
-          - os: macos-15
+          - os: macos-14
             platform: macos
             arch: arm64
     runs-on: ${{ matrix.os }}

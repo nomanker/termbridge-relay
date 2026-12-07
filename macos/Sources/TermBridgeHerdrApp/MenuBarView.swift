@@ -150,6 +150,7 @@ struct MenuBarView: View {
             } else {
                 VStack(spacing: 6) {
                     ForEach(runtime.onlineHosts) { host in
+                        let isHerdrHost = host.hostID.hasPrefix("herdr-")
                         HStack {
                             VStack(alignment: .leading, spacing: 1) {
                                 HStack(spacing: 4) {
@@ -163,9 +164,17 @@ struct MenuBarView: View {
                                             .padding(.vertical, 1)
                                             .background(Color.accentColor.opacity(0.15))
                                             .cornerRadius(4)
+                                    } else if !isHerdrHost {
+                                        Text("旧版 Host")
+                                            .font(.caption2)
+                                            .foregroundColor(.orange)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Color.orange.opacity(0.15))
+                                            .cornerRadius(4)
                                     }
                                 }
-                                Text(host.hostID)
+                                Text(isHerdrHost ? host.hostID : "\(host.hostID) · 需开启本应用「共享本机 Herdr」")
                                     .font(.caption2)
                                     .foregroundColor(.secondary)
                                     .lineLimit(1)
@@ -176,6 +185,7 @@ struct MenuBarView: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
+                            .disabled(!isHerdrHost)
                         }
                         .padding(8)
                         .background(Color.primary.opacity(0.05))

@@ -4,6 +4,15 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var runtime: RelayRuntime?
 
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         MainActor.assumeIsolated {
             runtime?.shutdown()
@@ -15,13 +24,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct TermBridgeHerdrApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var runtime = RelayRuntime()
+    @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
-        MenuBarExtra {
+        Window("TermBridge Herdr", id: "main") {
             MenuBarView(runtime: runtime)
+                .frame(minWidth: 360, idealWidth: 380, maxWidth: 440)
                 .onAppear {
                     appDelegate.runtime = runtime
+                    NSApp.activate(ignoringOtherApps: true)
                 }
+        }
+        .windowResizability(.contentSize)
+
+        MenuBarExtra {
+            VStack(spacing: 0) {
+                MenuBarView(runtime: runtime)
+                Divider()
+                HStack {
+                    Button("打开主窗口") {
+                        openWindow(id: "main")
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 10)
+            }
+            .onAppear {
+                appDelegate.runtime = runtime
+            }
         } label: {
             menuBarLabel
         }

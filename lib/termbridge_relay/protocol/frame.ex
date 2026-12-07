@@ -23,6 +23,7 @@ defmodule TermbridgeRelay.Protocol.Frame do
   @type_stream_close 18
   @type_stream_error 19
   @type_stream_half_close 20
+  @type_stream_open_ok 21
 
   @uuid_regex ~r/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/i
 
@@ -36,6 +37,7 @@ defmodule TermbridgeRelay.Protocol.Frame do
           | {:stream_close, non_neg_integer()}
           | {:stream_error, non_neg_integer(), binary()}
           | {:stream_half_close, non_neg_integer()}
+          | {:stream_open_ok, non_neg_integer()}
 
   @spec encode_control(map()) :: binary()
   def encode_control(msg) when is_map(msg) do
@@ -86,6 +88,11 @@ defmodule TermbridgeRelay.Protocol.Frame do
     <<@type_stream_half_close, stream_id::unsigned-big-32>>
   end
 
+  @spec encode_stream_open_ok(non_neg_integer()) :: binary()
+  def encode_stream_open_ok(stream_id) when is_integer(stream_id) and stream_id >= 0 do
+    <<@type_stream_open_ok, stream_id::unsigned-big-32>>
+  end
+
   @spec decode_frame(binary()) :: {:ok, frame()} | {:error, String.t()}
   def decode_frame(<<@type_control, body::binary>>) do
     case Msgpax.unpack(body) do
@@ -127,6 +134,10 @@ defmodule TermbridgeRelay.Protocol.Frame do
 
   def decode_frame(<<@type_stream_half_close, stream_id::unsigned-big-32>>) do
     {:ok, {:stream_half_close, stream_id}}
+  end
+
+  def decode_frame(<<@type_stream_open_ok, stream_id::unsigned-big-32>>) do
+    {:ok, {:stream_open_ok, stream_id}}
   end
 
   def decode_frame(<<type::8, _::binary>>) do
