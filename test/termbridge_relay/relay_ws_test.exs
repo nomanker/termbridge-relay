@@ -18,7 +18,7 @@ defmodule TermbridgeRelay.RelayWSTest do
     {:ok, {_ip, port}} = ThousandIsland.listener_info(server_pid)
 
     on_exit(fn ->
-      if Process.alive?(server_pid), do: GenServer.stop(server_pid, :normal)
+      if Process.alive?(server_pid), do: ThousandIsland.stop(server_pid)
     end)
 
     {:ok, port: port}
