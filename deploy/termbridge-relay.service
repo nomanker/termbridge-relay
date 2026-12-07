@@ -1,0 +1,22 @@
+[Unit]
+Description=Termbridge Multi-Tenant Relay (Elixir/BEAM)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=termbridge
+Group=termbridge
+WorkingDirectory=/opt/termbridge-relay
+EnvironmentFile=/etc/termbridge-relay.env
+Environment=HOME=/var/lib/termbridge-relay
+Environment=RELEASE_TMP=/var/lib/termbridge-relay/tmp
+ExecStart=/opt/termbridge-relay/bin/termbridge_relay start
+ExecStop=/opt/termbridge-relay/bin/termbridge_relay stop
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
