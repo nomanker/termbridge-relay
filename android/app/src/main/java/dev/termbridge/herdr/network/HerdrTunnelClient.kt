@@ -30,7 +30,7 @@ class HerdrTunnelClient(
     private val deviceName: String = "Android Herdr",
 ) {
     private val httpClient: OkHttpClient = TlsPinning.buildClient(config.relayUrl, config.tlsPin)
-    private val instanceId: String = "android-tun-${UUID.randomUUID().toString().take(8)}"
+    private val instanceId: String = UUID.randomUUID().toString()
     private val nextStreamId = AtomicInteger(1)
     private val pendingStreams = ConcurrentHashMap<Int, PendingRpcStream>()
 
@@ -210,12 +210,18 @@ class HerdrTunnelClient(
                             "role" to "client",
                             "hostId" to hostId,
                             "name" to deviceName,
-                            "wantsHosts" to false,
+                            "wantsHosts" to true,
                             "wantsTopology" to false,
                             "clientInstanceId" to instanceId,
                         )
                     ).toByteString()
                 )
+            }
+
+            "host_list_result" -> {
+                if (!readyDeferred.isCompleted) {
+                    readyDeferred.complete(Unit)
+                }
             }
 
             "host_status" -> {

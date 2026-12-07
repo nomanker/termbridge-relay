@@ -73,7 +73,7 @@ fun WorkspacesScreen(
     }
     val statusLabel = when (state.discovery.connectionState) {
         ConnectionState.CONNECTED -> "已连接 · $relayDisplay"
-        ConnectionState.CONNECTING -> "正在连接 $relayDisplay..."
+        ConnectionState.CONNECTING -> state.discovery.error?.let { "正在重连 ($it)" } ?: "正在连接 $relayDisplay..."
         ConnectionState.ERROR -> state.discovery.error ?: "连接错误"
         ConnectionState.DISCONNECTED -> "未连接"
     }

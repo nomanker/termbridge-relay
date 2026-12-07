@@ -61,7 +61,7 @@ class RelayDiscoveryClient(
     @Volatile private var webSocket: WebSocket? = null
     @Volatile private var generation: Long = 0
     private var reconnectJob: Job? = null
-    private val instanceId: String = "android-mon-${UUID.randomUUID().toString().take(8)}"
+    private val instanceId: String = UUID.randomUUID().toString()
 
     fun connect(config: PairingConfig) {
         if (!config.isValid) {
@@ -167,9 +167,6 @@ class RelayDiscoveryClient(
                         "clientInstanceId" to instanceId,
                     ),
                 )
-                _state.update {
-                    it.copy(connectionState = ConnectionState.CONNECTED, error = null)
-                }
             }
 
             "host_list_result" -> {
@@ -223,18 +220,19 @@ class RelayDiscoveryClient(
             }
             return
         }
-        val authRejected = code == 4001 || code == 4003
+        val fatalReject = code == 4001 || code == 4002 || code == 4003
         _state.update {
             it.copy(
-                connectionState = if (authRejected) ConnectionState.ERROR else ConnectionState.CONNECTING,
+                connectionState = if (fatalReject) ConnectionState.ERROR else ConnectionState.CONNECTING,
                 error = when {
-                    authRejected -> "认证失败（密钥错误）"
+                    code == 4001 || code == 4003 -> "认证失败（密钥错误）"
+                    code == 4002 -> "握手被拒绝: $reason"
                     reason.isNotBlank() -> reason
                     else -> "连接断开，正在重连..."
                 },
             )
         }
-        if (authRejected) return
+        if (fatalReject) return
 
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
