@@ -309,6 +309,8 @@ final class RelayRuntime: ObservableObject {
 
     private func relayEnvironment() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
+        env["LANG"] = env["LANG"] ?? "en_US.UTF-8"
+        env["LC_ALL"] = env["LC_ALL"] ?? "en_US.UTF-8"
         env["RELAY_URL"] = SettingsStore.normalizeMiddle(config.relayURL)
         env["TB_SECRET"] = config.secret
         env["TB_TLS_PIN"] = config.normalizedPin

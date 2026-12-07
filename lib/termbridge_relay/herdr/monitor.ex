@@ -20,6 +20,7 @@ defmodule TermbridgeRelay.Herdr.Monitor do
 
   @impl true
   def init(opts) do
+    _ = :io.setopts(:standard_io, encoding: :unicode)
     relay_url = Settings.resolve_relay_url(opts)
     secret = Settings.resolve_secret(opts)
     tls_pin = Settings.resolve_tls_pin(opts)

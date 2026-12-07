@@ -16,6 +16,8 @@ while [ $# -gt 0 ]; do
 done
 
 export TB_MODE=monitor
+export LANG="${LANG:-en_US.UTF-8}"
+export LC_ALL="${LC_ALL:-en_US.UTF-8}"
 export RELEASE_DISTRIBUTION=none
 export RELEASE_TMP="${RELEASE_TMP:-${TMPDIR:-/tmp}/tb-monitor-erl-$$}"
 mkdir -p "$RELEASE_TMP"
