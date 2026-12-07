@@ -464,6 +464,17 @@ private fun PaneRow(
                 }
             }
 
+            if (!pane.subtitle.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = pane.subtitle,
+                    color = HerdrColors.TextSecondary.copy(alpha = 0.85f),
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
             Spacer(modifier = Modifier.height(3.dp))
 
             Row(

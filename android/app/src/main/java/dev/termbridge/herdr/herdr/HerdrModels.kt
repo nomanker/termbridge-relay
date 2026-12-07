@@ -14,6 +14,7 @@ data class HerdrPane(
     val workspaceId: String,
     val workspaceLabel: String,
     val title: String,
+    val subtitle: String? = null,
     val agent: String?,
     val status: String,
     val cwd: String?,
@@ -64,6 +65,14 @@ object HerdrParser {
             workspaceLabels[id] = label
         }
 
+        val tabsById = HashMap<String, JSONObject>()
+        val tabsArr = snapshot.optJSONArray("tabs") ?: JSONArray()
+        for (i in 0 until tabsArr.length()) {
+            val tab = tabsArr.optJSONObject(i) ?: continue
+            val tid = tab.optString("tab_id").ifBlank { continue }
+            tabsById[tid] = tab
+        }
+
         val agentsByPane = HashMap<String, JSONObject>()
         val agentsArr = snapshot.optJSONArray("agents") ?: JSONArray()
         for (i in 0 until agentsArr.length()) {
@@ -98,6 +107,7 @@ object HerdrParser {
             val paneId = p.optString("pane_id").ifBlank { continue }
             val wsId = p.optString("workspace_id").ifBlank { "default" }
             val wsLabel = workspaceLabels[wsId] ?: wsId
+            val tabInfo = p.optString("tab_id").takeIf { it.isNotBlank() }?.let { tabsById[it] }
             val agentInfo = agentsByPane[paneId]
 
             val cwd = firstNonBlank(
@@ -111,24 +121,39 @@ object HerdrParser {
                 p.optString("agent"),
                 agentInfo?.optString("agent"),
             )
-            val explicitName = firstNonBlank(
-                agentInfo?.optString("name"),
-                p.optString("title"),
-                p.optString("label"),
+            val tabLabel = firstNonBlank(
+                tabInfo?.optString("label"),
+                tabInfo?.optString("title"),
+                tabInfo?.optString("name"),
+            )
+            val terminalTitle = firstNonBlank(
                 p.optString("terminal_title_stripped"),
+            )
+            val explicitName = firstNonBlank(
+                tabLabel,
+                p.optString("label"),
+                p.optString("title"),
+                agentInfo?.optString("name"),
+                terminalTitle,
             )
             val status = firstNonBlank(
                 agentInfo?.optString("agent_status"),
                 p.optString("agent_status"),
+                tabInfo?.optString("agent_status"),
             ) ?: "idle"
             val (cols, rows) = sizesByPane[paneId] ?: (80 to 24)
             val revision = p.optLong("revision", 0L)
+            val resolvedTitle = explicitName ?: agent ?: "shell"
+            val subtitle = terminalTitle?.takeIf {
+                it.isNotBlank() && !it.equals(resolvedTitle, ignoreCase = true)
+            }
 
             val pane = HerdrPane(
                 paneId = paneId,
                 workspaceId = wsId,
                 workspaceLabel = wsLabel,
-                title = explicitName ?: agent ?: "shell",
+                title = resolvedTitle,
+                subtitle = subtitle,
                 agent = agent,
                 status = status,
                 cwd = cwd,

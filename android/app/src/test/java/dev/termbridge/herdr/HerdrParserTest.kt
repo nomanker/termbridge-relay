@@ -19,11 +19,15 @@ class HerdrParserTest {
                   "workspaces": [
                     {"workspace_id": "w1", "label": "termbridge-relay"}
                   ],
+                  "tabs": [
+                    {"tab_id": "w1:t1", "workspace_id": "w1", "label": "修改服务端", "agent_status": "working"}
+                  ],
                   "panes": [
                     {
                       "pane_id": "w1:p1",
                       "workspace_id": "w1",
-                      "title": "Claude Code",
+                      "tab_id": "w1:t1",
+                      "terminal_title_stripped": "Refactor Relay | project",
                       "cwd": "/Users/dev/workspace/termbridge-relay",
                       "display_agent": "claude",
                       "agent_status": "working",
@@ -57,7 +61,8 @@ class HerdrParserTest {
         assertEquals("termbridge-relay", snap.workspaces[0].label)
         val pane = snap.workspaces[0].panes[0]
         assertEquals("w1:p1", pane.paneId)
-        assertEquals("Refactor Relay", pane.title)
+        assertEquals("修改服务端", pane.title)
+        assertEquals("Refactor Relay | project", pane.subtitle)
         assertEquals("claude", pane.agent)
         assertEquals("working", pane.status)
         assertEquals(120, pane.cols)
