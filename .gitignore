@@ -10,3 +10,7 @@ erl_crash.dump
 /config/*.secret.exs
 .env
 *.tmp
+/dist/
+/macos/.build/
+/macos/.swiftpm/
+

@@ -56,10 +56,16 @@ jobs:
           tar -czf "dist/termbridge-relay-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz" \
             -C _build/prod/rel/termbridge_relay .
 
+      - name: Build macOS Menu Bar App (.app zip)
+        if: matrix.platform == 'macos'
+        run: ./macos/scripts/build-app.sh
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.platform }}-${{ matrix.arch }}
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
 
   publish:
     needs: build
@@ -74,7 +80,7 @@ jobs:
 
       - name: Generate SHA256SUMS
         working-directory: artifacts
-        run: sha256sum *.tar.gz > SHA256SUMS.txt
+        run: sha256sum *.tar.gz *.zip > SHA256SUMS.txt
 
       - name: Determine release tag
         id: tag
@@ -92,6 +98,7 @@ jobs:
           generate_release_notes: true
           files: |
             artifacts/*.tar.gz
+            artifacts/*.zip
             artifacts/SHA256SUMS.txt
             deploy/termbridge-relay.service
             deploy/termbridge-relay.env.example

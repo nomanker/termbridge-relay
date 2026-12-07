@@ -53,7 +53,16 @@ mix run --no-halt
 
 ## Native Remote Herdr Tunnel (Computer B -> Relay -> Computer A)
 
-You can use the **native `herdr` client** on Computer B to attach directly to Computer A's Herdr server through your Relay (NAT-friendly, no SSH port forwarding, preserves native Herdr workspaces/tabs/splits/shortcuts):
+### macOS Menu Bar App (Recommended, Zero Setup)
+
+Download **`TermBridge-Herdr-macos-arm64.zip`** from [GitHub Releases](https://github.com/nomanker/termbridge-relay/releases) (or build locally with `./macos/scripts/build-app.sh`), unzip, and drag **`TermBridge Herdr.app`** to `/Applications`.
+
+- Bundled with the Elixir runtime (~9 MB zipped, no Elixir installation required).
+- Auto-imports `~/.termbridge/settings.json` (`middle`, `secret`, `tlsPin`), or supports 1-click **New Isolated Room**, **Copy Pairing Link**, and **Paste Import**.
+- Toggle **Share Local Herdr** to expose this Mac's `~/.config/herdr/herdr.sock`.
+- Shows all online machines in real time; click **Open in Herdr** to launch native `herdr` directly inside iTerm2 / Ghostty / WezTerm / Kitty / Terminal.app.
+
+### CLI / Mix Usage
 
 ### On Computer A (where Herdr runs)
 

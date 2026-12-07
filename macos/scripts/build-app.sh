@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Builds a self-contained "TermBridge Herdr.app" macOS menu bar app bundling
+# the Elixir OTP Release inside Contents/Resources/relay (no Elixir required
+# on target Macs).
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+MACOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$MACOS_DIR/.." && pwd)"
+DIST_DIR="$REPO_ROOT/dist"
+APP_NAME="TermBridge Herdr.app"
+APP_BUNDLE="$DIST_DIR/$APP_NAME"
+VERSION="${VERSION:-0.3.0}"
+
+echo "==> 1/4 Building Elixir OTP release (MIX_ENV=prod)..."
+(
+  cd "$REPO_ROOT"
+  MIX_ENV=prod mix deps.get --only prod
+  MIX_ENV=prod mix compile --warnings-as-errors
+  MIX_ENV=prod mix release --overwrite
+)
+
+echo "==> 2/4 Building SwiftUI menu bar app (release)..."
+(
+  cd "$MACOS_DIR"
+  swift build -c release
+)
+
+SWIFT_BIN="$(cd "$MACOS_DIR" && swift build -c release --show-bin-path)/TermBridgeHerdrApp"
+
+echo "==> 3/4 Assembling $APP_BUNDLE..."
+rm -rf "$APP_BUNDLE"
+mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources/relay"
+
+cp "$SWIFT_BIN" "$APP_BUNDLE/Contents/MacOS/TermBridgeHerdrApp"
+chmod +x "$APP_BUNDLE/Contents/MacOS/TermBridgeHerdrApp"
+
+cp -R "$REPO_ROOT/_build/prod/rel/termbridge_relay/." "$APP_BUNDLE/Contents/Resources/relay/"
+
+cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh_CN</string>
+  <key>CFBundleExecutable</key>
+  <string>TermBridgeHerdrApp</string>
+  <key>CFBundleIdentifier</key>
+  <string>dev.termbridge.herdr-menu</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>TermBridge Herdr</string>
+  <key>CFBundleDisplayName</key>
+  <string>TermBridge Herdr</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${VERSION}</string>
+  <key>CFBundleVersion</key>
+  <string>${VERSION}</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>TermBridge Herdr 需要自动化权限以在您选择的终端中打开远程 Herdr 会话。</string>
+</dict>
+</plist>
+PLIST
+
+echo "==> 4/4 Ad-hoc signing $APP_NAME..."
+codesign --force --deep --sign - "$APP_BUNDLE"
+
+ARCH="$(uname -m)"
+ZIP_PATH="$DIST_DIR/TermBridge-Herdr-macos-${ARCH}.zip"
+rm -f "$ZIP_PATH"
+(
+  cd "$DIST_DIR"
+  ditto -c -k --sequesterRsrc --keepParent "$APP_NAME" "$ZIP_PATH"
+)
+
+echo "Built app: $APP_BUNDLE"
+echo "Built zip: $ZIP_PATH"

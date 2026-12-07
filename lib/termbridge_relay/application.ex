@@ -15,6 +15,9 @@ defmodule TermbridgeRelay.Application do
         :host ->
           [TermbridgeRelay.Herdr.HostBridge]
 
+        :monitor ->
+          [TermbridgeRelay.Herdr.Monitor]
+
         :herdr_proxy ->
           proxy_opts =
             [

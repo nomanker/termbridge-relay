@@ -1,0 +1,374 @@
+import AppKit
+import Foundation
+import ServiceManagement
+
+struct OnlineHost: Identifiable, Equatable {
+    let hostID: String
+    let name: String
+    var id: String { hostID }
+}
+
+enum ConnectionState: Equatable {
+    case unconfigured
+    case connecting
+    case connected
+    case disconnected(String)
+}
+
+@MainActor
+final class RelayRuntime: ObservableObject {
+    @Published var config: RelayConfig
+    @Published var connectionState: ConnectionState = .unconfigured
+    @Published var relayName: String?
+    @Published var onlineHosts: [OnlineHost] = []
+    @Published var localHerdrRunning: Bool = false
+    @Published var hostSharingActive: Bool = false
+    @Published var lastError: String?
+    @Published var toastMessage: String?
+    @Published var launchAtLogin: Bool = false
+
+    private var monitorProcess: Process?
+    private var hostProcess: Process?
+    private var herdrCheckTimer: Timer?
+    private var stdoutBuffer = Data()
+
+    init() {
+        self.config = SettingsStore.load()
+        self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
+        refreshLocalHerdrStatus()
+        startHerdrWatcher()
+        applyConfig(restartAll: true)
+    }
+
+    // MARK: - Bundled Elixir Release Discovery
+
+    var relayBinDirectory: URL? {
+        if let res = Bundle.main.resourceURL?.appendingPathComponent("relay/bin"),
+           FileManager.default.isExecutableFile(atPath: res.appendingPathComponent("termbridge_relay").path) {
+            return res
+        }
+        // Development fallback when launched via `swift run` from macos/
+        let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        for rel in [
+            "_build/prod/rel/termbridge_relay/bin",
+            "../_build/prod/rel/termbridge_relay/bin",
+        ] {
+            let candidate = cwd.appendingPathComponent(rel).standardizedFileURL
+            if FileManager.default.isExecutableFile(atPath: candidate.appendingPathComponent("termbridge_relay").path) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    var localHerdrSocketPath: String {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/herdr/herdr.sock").path
+    }
+
+    // MARK: - Actions
+
+    func saveAndReconnect(_ updated: RelayConfig) {
+        config = updated
+        SettingsStore.save(updated)
+        lastError = nil
+        applyConfig(restartAll: true)
+    }
+
+    func toggleShareLocalHerdr(_ enabled: Bool) {
+        config.shareLocalHerdr = enabled
+        SettingsStore.save(config)
+        if enabled {
+            startHostBridge()
+        } else {
+            stopHostBridge()
+        }
+    }
+
+    func toggleLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+        } catch {
+            lastError = "设置开机自启失败：\(error.localizedDescription)"
+            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+        }
+    }
+
+    func openRemoteHerdr(host: OnlineHost) {
+        guard let binDir = relayBinDirectory else {
+            lastError = "未找到内置 Elixir 引擎（relay/bin）"
+            return
+        }
+        let tbHerdr = binDir.appendingPathComponent("tb-herdr")
+        let terminal = TerminalApp(rawValue: config.preferredTerminal) ?? TerminalApp.defaultInstalled()
+        do {
+            try TerminalLauncher.launchRemoteHerdr(
+                tbHerdrBin: tbHerdr,
+                config: config,
+                targetHostID: host.hostID,
+                targetHostName: host.name,
+                terminal: terminal
+            )
+            showToast("已在 \(terminal.rawValue) 中打开 \(host.name)")
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    func createNewRoomAndCopyLink() {
+        do {
+            let room = try SettingsStore.generateNewRoom(from: config.relayURL)
+            var updated = config
+            updated.relayURL = room.relayURL
+            updated.secret = room.secret
+            saveAndReconnect(updated)
+            copyPairingLink()
+            showToast("已创建隔离房间并复制配对链接")
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    func copyPairingLink() {
+        guard let uri = SettingsStore.buildPairingURI(config: config) else {
+            lastError = "请先配置中继地址和密钥"
+            return
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(uri, forType: .string)
+        showToast("已复制配对链接，发给另一台 Mac 导入即可")
+    }
+
+    func importPairingFromClipboard() {
+        guard let text = NSPasteboard.general.string(forType: .string),
+              let parsed = SettingsStore.parsePairingURI(text) else {
+            lastError = "剪贴板中没有有效的 termbridge://pair 配对链接"
+            return
+        }
+        var updated = config
+        updated.relayURL = parsed.relayURL
+        updated.secret = parsed.secret
+        if let pin = parsed.tlsPin {
+            updated.tlsPin = pin
+        }
+        saveAndReconnect(updated)
+        showToast("已导入配对配置并重新连接")
+    }
+
+    func shutdown() {
+        herdrCheckTimer?.invalidate()
+        stopHostBridge()
+        stopMonitor()
+    }
+
+    // MARK: - Subprocess Management
+
+    private func applyConfig(restartAll: Bool) {
+        if restartAll {
+            stopMonitor()
+            stopHostBridge()
+        }
+
+        guard config.isConfigured else {
+            connectionState = .unconfigured
+            onlineHosts = []
+            return
+        }
+
+        startMonitor()
+        if config.shareLocalHerdr {
+            startHostBridge()
+        }
+    }
+
+    private func startMonitor() {
+        guard let binDir = relayBinDirectory else {
+            connectionState = .disconnected("缺少内置 Elixir Release")
+            return
+        }
+
+        stopMonitor()
+        connectionState = .connecting
+        onlineHosts = []
+        stdoutBuffer.removeAll()
+
+        let proc = Process()
+        proc.executableURL = binDir.appendingPathComponent("tb-monitor")
+        proc.environment = relayEnvironment()
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let chunk = handle.availableData
+            guard !chunk.isEmpty else { return }
+            Task { @MainActor [weak self] in
+                self?.consumeMonitorChunk(chunk)
+            }
+        }
+
+        proc.terminationHandler = { [weak self] p in
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            Task { @MainActor [weak self] in
+                guard let self, self.monitorProcess === p else { return }
+                self.monitorProcess = nil
+                if case .connected = self.connectionState {
+                    self.connectionState = .disconnected("监控进程已退出")
+                }
+            }
+        }
+
+        do {
+            try proc.run()
+            monitorProcess = proc
+        } catch {
+            connectionState = .disconnected("启动失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func stopMonitor() {
+        if let proc = monitorProcess {
+            monitorProcess = nil
+            if proc.isRunning { proc.terminate() }
+        }
+    }
+
+    private func startHostBridge() {
+        guard config.isConfigured else {
+            hostSharingActive = false
+            return
+        }
+        guard let binDir = relayBinDirectory else {
+            lastError = "缺少内置 Elixir Release"
+            hostSharingActive = false
+            return
+        }
+
+        stopHostBridge()
+
+        let proc = Process()
+        proc.executableURL = binDir.appendingPathComponent("tb-host")
+        var env = relayEnvironment()
+        env["TB_HOST_ID"] = config.hostID
+        env["TB_HOST_NAME"] = config.hostName
+        env["TB_HERDR_SOCKET"] = localHerdrSocketPath
+        proc.environment = env
+
+        let errPipe = Pipe()
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = errPipe
+
+        proc.terminationHandler = { [weak self] p in
+            Task { @MainActor [weak self] in
+                guard let self, self.hostProcess === p else { return }
+                self.hostProcess = nil
+                self.hostSharingActive = false
+            }
+        }
+
+        do {
+            try proc.run()
+            hostProcess = proc
+            hostSharingActive = true
+        } catch {
+            lastError = "启动本机共享失败：\(error.localizedDescription)"
+            hostSharingActive = false
+        }
+    }
+
+    private func stopHostBridge() {
+        if let proc = hostProcess {
+            hostProcess = nil
+            if proc.isRunning { proc.terminate() }
+        }
+        hostSharingActive = false
+    }
+
+    private func relayEnvironment() -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        env["RELAY_URL"] = SettingsStore.normalizeMiddle(config.relayURL)
+        env["TB_SECRET"] = config.secret
+        env["TB_TLS_PIN"] = config.normalizedPin
+        env["RELEASE_DISTRIBUTION"] = "none"
+        // Writable RELEASE_TMP inside user temp dir (App bundle is read-only)
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("termbridge-herdr-erl")
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        env["RELEASE_TMP"] = tmpDir.path
+        return env
+    }
+
+    private func consumeMonitorChunk(_ chunk: Data) {
+        stdoutBuffer.append(chunk)
+        while let range = stdoutBuffer.range(of: Data([0x0A])) {
+            let lineData = stdoutBuffer.subdata(in: 0..<range.lowerBound)
+            stdoutBuffer.removeSubrange(0..<range.upperBound)
+            guard !lineData.isEmpty,
+                  let json = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+                  let event = json["event"] as? String else {
+                continue
+            }
+            handleMonitorEvent(event, payload: json)
+        }
+    }
+
+    private func handleMonitorEvent(_ event: String, payload: [String: Any]) {
+        switch event {
+        case "connecting":
+            connectionState = .connecting
+        case "connected":
+            connectionState = .connected
+            lastError = nil
+        case "disconnected":
+            let reason = payload["reason"] as? String ?? "连接已断开"
+            connectionState = .disconnected(reason)
+            onlineHosts = []
+        case "error":
+            if let msg = payload["message"] as? String {
+                lastError = msg
+            }
+        case "hosts":
+            if let name = payload["relayName"] as? String, !name.isEmpty {
+                relayName = name
+            }
+            if let list = payload["hosts"] as? [[String: Any]] {
+                onlineHosts = list.compactMap { item in
+                    guard let id = item["hostId"] as? String, !id.isEmpty else { return nil }
+                    let name = (item["name"] as? String) ?? id
+                    return OnlineHost(hostID: id, name: name)
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    private func startHerdrWatcher() {
+        herdrCheckTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshLocalHerdrStatus()
+            }
+        }
+    }
+
+    func refreshLocalHerdrStatus() {
+        localHerdrRunning = FileManager.default.fileExists(atPath: localHerdrSocketPath)
+    }
+
+    private func showToast(_ text: String) {
+        toastMessage = text
+        Task {
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            if toastMessage == text {
+                toastMessage = nil
+            }
+        }
+    }
+}

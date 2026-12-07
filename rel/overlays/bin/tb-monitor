@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Emits newline-delimited JSON events for live Relay connection state and
+# online Host roster. Consumed by the macOS menu bar app.
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --relay)  export RELAY_URL="$2"; shift 2 ;;
+    --secret) export TB_SECRET="$2"; shift 2 ;;
+    --pin)    export TB_TLS_PIN="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+
+export TB_MODE=monitor
+export RELEASE_DISTRIBUTION=none
+exec "$DIR/termbridge_relay" start

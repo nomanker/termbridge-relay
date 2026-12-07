@@ -1,7 +1,7 @@
 defmodule TermbridgeRelay.HerdrTunnelTest do
   use ExUnit.Case, async: false
 
-  alias TermbridgeRelay.Herdr.{HostBridge, LocalProxy}
+  alias TermbridgeRelay.Herdr.{HostBridge, LocalProxy, Monitor}
   alias TermbridgeRelay.Protocol.Auth
   alias TermbridgeRelay.Tenants.Store
 
@@ -118,6 +118,42 @@ defmodule TermbridgeRelay.HerdrTunnelTest do
     :gen_tcp.close(s2)
     LocalProxy.stop(proxy_pid)
     GenServer.stop(host_pid, :normal)
+  end
+
+  test "Monitor observes empty room and receives live host updates when a Host joins", %{port: port} do
+    secret = Auth.generate_secret()
+    room_id = Auth.room_id_for_secret(secret)
+    relay_url = "ws://127.0.0.1:#{port}/r/#{room_id}"
+
+    {:ok, mon_pid} =
+      Monitor.start_link(
+        relay_url: relay_url,
+        secret: secret,
+        notify: self(),
+        emit_stdout: false,
+        reconnect: false
+      )
+
+    assert_receive {:monitor_event, %{"event" => "connecting"}}, 2_000
+    assert_receive {:monitor_event, %{"event" => "connected"}}, 2_000
+    assert_receive {:monitor_event, %{"event" => "hosts", "hosts" => []}}, 2_000
+
+    {:ok, host_pid} =
+      HostBridge.start_link(
+        relay_url: relay_url,
+        secret: secret,
+        host_id: "mac-studio",
+        host_name: "Mac Studio",
+        herdr_socket: "/tmp/unused.sock",
+        reconnect: false
+      )
+
+    assert_receive {:monitor_event,
+                    %{"event" => "hosts", "hosts" => [%{"hostId" => "mac-studio", "name" => "Mac Studio"}]}},
+                   2_000
+
+    GenServer.stop(host_pid, :normal)
+    GenServer.stop(mon_pid, :normal)
   end
 
   defp accept_echo(listen_socket) do

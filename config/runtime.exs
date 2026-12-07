@@ -31,8 +31,14 @@ if config_env() != :test do
       "host" -> :host
       "herdr_proxy" -> :herdr_proxy
       "herdr" -> :herdr_proxy
+      "monitor" -> :monitor
       _ -> :relay
     end
+
+  if mode == :monitor do
+    config :logger, :default_handler, config: %{type: :standard_error}
+    config :logger, level: :error
+  end
 
   tenant_mode =
     case System.get_env("TB_TENANT_MODE") do
