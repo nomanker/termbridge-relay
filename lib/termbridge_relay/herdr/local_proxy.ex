@@ -1,11 +1,13 @@
 defmodule TermbridgeRelay.Herdr.LocalProxy do
   @moduledoc """
-  Local Unix Domain Socket proxy that tunnels native `herdr` client connections
-  through a Termbridge Relay to a remote `HostBridge`.
+  Local Unix Domain Socket proxy that tunnels BOTH native `herdr` sockets
+  (`herdr.sock` for API/status and sibling `herdr-client.sock` for the
+  interactive TUI) through a Termbridge Relay to a remote `HostBridge`.
 
   Usage on the client computer:
-    1. Start `LocalProxy` listening at `/tmp/tb-herdr.sock` targeting `host_id`
-    2. Run `HERDR_SOCKET_PATH=/tmp/tb-herdr.sock herdr` (or `herdr status`, `herdr api snapshot`, etc.)
+    1. Start `LocalProxy` listening at `/tmp/tb-herdr-xxx/herdr.sock`
+       (automatically also creates `/tmp/tb-herdr-xxx/herdr-client.sock`)
+    2. Run `HERDR_SOCKET_PATH=/tmp/tb-herdr-xxx/herdr.sock herdr`
   """
 
   use GenServer
@@ -39,62 +41,64 @@ defmodule TermbridgeRelay.Herdr.LocalProxy do
     tls_pin = Settings.resolve_tls_pin(opts)
     target_host_id = Keyword.get(opts, :host_id, "")
     listen_path = Keyword.get(opts, :socket_path) || default_listen_path(target_host_id)
+    client_listen_path = derive_client_socket(listen_path)
     reconnect? = Keyword.get(opts, :reconnect, true)
     notify = Keyword.get(opts, :notify)
 
     _ = File.rm(listen_path)
+    _ = File.rm(client_listen_path)
     File.mkdir_p!(Path.dirname(listen_path))
 
-    case :gen_tcp.listen(0, [
-           :binary,
-           {:ifaddr, {:local, String.to_charlist(listen_path)}},
-           {:active, false},
-           {:exit_on_close, false},
-           {:reuseaddr, true}
-         ]) do
-      {:ok, listen_socket} ->
-        _ = File.chmod(listen_path, 0o600)
+    with {:ok, api_listen_socket} <- listen_unix(listen_path),
+         {:ok, client_listen_socket} <- listen_unix(client_listen_path) do
+      hello = %{
+        "t" => "hello",
+        "role" => "client",
+        "hostId" => target_host_id,
+        "name" => Keyword.get(opts, :client_name, "Herdr Proxy"),
+        "wantsHosts" => false,
+        "wantsTopology" => false,
+        "clientInstanceId" => Auth.random_uuid()
+      }
 
-        hello = %{
-          "t" => "hello",
-          "role" => "client",
-          "hostId" => target_host_id,
-          "name" => Keyword.get(opts, :client_name, "Herdr Proxy"),
-          "wantsHosts" => false,
-          "wantsTopology" => false,
-          "clientInstanceId" => Auth.random_uuid()
-        }
+      {:ok, relay_pid} =
+        RelayClient.start_link(
+          relay_url: relay_url,
+          secret: secret,
+          tls_pin: tls_pin,
+          hello: hello,
+          owner: self(),
+          reconnect: reconnect?
+        )
 
-        {:ok, relay_pid} =
-          RelayClient.start_link(
-            relay_url: relay_url,
-            secret: secret,
-            tls_pin: tls_pin,
-            hello: hello,
-            owner: self(),
-            reconnect: reconnect?
-          )
+      proxy_pid = self()
+      api_acceptor = spawn_link(fn -> accept_loop(api_listen_socket, proxy_pid, "herdr") end)
 
-        proxy_pid = self()
-        acceptor = spawn_link(fn -> accept_loop(listen_socket, proxy_pid) end)
+      client_acceptor =
+        spawn_link(fn -> accept_loop(client_listen_socket, proxy_pid, "herdr-client") end)
 
-        {:ok,
-         %{
-           relay_url: relay_url,
-           target_host_id: target_host_id,
-           listen_path: listen_path,
-           listen_socket: listen_socket,
-           acceptor: acceptor,
-           relay_pid: relay_pid,
-           connected: false,
-           notify: notify,
-           next_stream_id: 1,
-           streams: %{},
-           pending_acks: %{},
-           monitors: %{}
-         }}
-
+      {:ok,
+       %{
+         relay_url: relay_url,
+         target_host_id: target_host_id,
+         listen_path: listen_path,
+         client_listen_path: client_listen_path,
+         api_listen_socket: api_listen_socket,
+         client_listen_socket: client_listen_socket,
+         api_acceptor: api_acceptor,
+         client_acceptor: client_acceptor,
+         relay_pid: relay_pid,
+         connected: false,
+         notify: notify,
+         next_stream_id: 1,
+         streams: %{},
+         pending_acks: %{},
+         monitors: %{}
+       }}
+    else
       {:error, reason} ->
+        _ = File.rm(listen_path)
+        _ = File.rm(client_listen_path)
         {:stop, {:listen_failed, listen_path, reason}}
     end
   end
@@ -121,12 +125,12 @@ defmodule TermbridgeRelay.Herdr.LocalProxy do
     {:noreply, %{state | connected: false}}
   end
 
-  def handle_info({:accepted_unix, client_socket}, %{connected: false} = state) do
+  def handle_info({:accepted_unix, _target, client_socket}, %{connected: false} = state) do
     :gen_tcp.close(client_socket)
     {:noreply, state}
   end
 
-  def handle_info({:accepted_unix, client_socket}, state) do
+  def handle_info({:accepted_unix, target, client_socket}, state) do
     stream_id = state.next_stream_id
 
     {:ok, worker_pid} =
@@ -134,7 +138,7 @@ defmodule TermbridgeRelay.Herdr.LocalProxy do
 
     case :gen_tcp.controlling_process(client_socket, worker_pid) do
       :ok ->
-        RelayClient.send_binary(state.relay_pid, Frame.encode_stream_open(stream_id, "herdr"))
+        RelayClient.send_binary(state.relay_pid, Frame.encode_stream_open(stream_id, target))
         UnixStream.activate(worker_pid)
         ref = Process.monitor(worker_pid)
         ack_timer = Process.send_after(self(), {:stream_open_timeout, stream_id}, 4_000)
@@ -177,6 +181,7 @@ defmodule TermbridgeRelay.Herdr.LocalProxy do
         {:noreply, state}
 
       {_pid, streams} ->
+        state = clear_pending_ack(state, stream_id)
         RelayClient.send_binary(state.relay_pid, Frame.encode_stream_close(stream_id))
         {:noreply, %{state | streams: streams}}
     end
@@ -250,6 +255,8 @@ defmodule TermbridgeRelay.Herdr.LocalProxy do
             {:noreply, state}
 
           {_pid, streams} ->
+            state = clear_pending_ack(state, stream_id)
+
             if reason != :normal do
               RelayClient.send_binary(state.relay_pid, Frame.encode_stream_close(stream_id))
             end
@@ -265,20 +272,39 @@ defmodule TermbridgeRelay.Herdr.LocalProxy do
   def terminate(_reason, state) do
     _ = close_all_streams(state)
     if state.relay_pid, do: RelayClient.close(state.relay_pid)
-    if state.listen_socket, do: :gen_tcp.close(state.listen_socket)
+    if state.api_listen_socket, do: :gen_tcp.close(state.api_listen_socket)
+    if state.client_listen_socket, do: :gen_tcp.close(state.client_listen_socket)
     _ = File.rm(state.listen_path)
+    _ = File.rm(state.client_listen_path)
     :ok
   end
 
-  defp accept_loop(listen_socket, proxy_pid) do
+  defp listen_unix(path) do
+    case :gen_tcp.listen(0, [
+           :binary,
+           {:ifaddr, {:local, String.to_charlist(path)}},
+           {:active, false},
+           {:exit_on_close, false},
+           {:reuseaddr, true}
+         ]) do
+      {:ok, sock} ->
+        _ = File.chmod(path, 0o600)
+        {:ok, sock}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp accept_loop(listen_socket, proxy_pid, target) do
     case :gen_tcp.accept(listen_socket) do
       {:ok, client_socket} ->
         case :gen_tcp.controlling_process(client_socket, proxy_pid) do
-          :ok -> send(proxy_pid, {:accepted_unix, client_socket})
+          :ok -> send(proxy_pid, {:accepted_unix, target, client_socket})
           {:error, _} -> :gen_tcp.close(client_socket)
         end
 
-        accept_loop(listen_socket, proxy_pid)
+        accept_loop(listen_socket, proxy_pid, target)
 
       {:error, :closed} ->
         :ok
@@ -323,10 +349,27 @@ defmodule TermbridgeRelay.Herdr.LocalProxy do
       host_id
       |> to_string()
       |> String.replace(~r/[^a-zA-Z0-9_-]+/, "-")
-      |> String.slice(0, 24)
+      |> String.slice(0, 18)
       |> then(fn s -> if s == "", do: "default", else: s end)
 
     suffix = :crypto.strong_rand_bytes(3) |> Base.encode16(case: :lower)
-    "/tmp/tb-herdr-#{tag}-#{suffix}.sock"
+    dir = "/tmp/tb-h-#{tag}-#{suffix}"
+    File.mkdir_p!(dir)
+    _ = File.chmod(dir, 0o700)
+    Path.join(dir, "herdr.sock")
+  end
+
+  defp derive_client_socket(api_socket_path) do
+    dir = Path.dirname(api_socket_path)
+    base = Path.basename(api_socket_path)
+
+    client_name =
+      if String.ends_with?(base, ".sock") do
+        String.replace_suffix(base, ".sock", "-client.sock")
+      else
+        "herdr-client.sock"
+      end
+
+    Path.join(dir, client_name)
   end
 end

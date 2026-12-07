@@ -36,6 +36,7 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
     host_id = Settings.resolve_host_id(opts)
     host_name = Settings.resolve_host_name(opts)
     herdr_socket = Settings.resolve_herdr_socket(opts)
+    herdr_client_socket = derive_client_socket(herdr_socket)
     reconnect? = Keyword.get(opts, :reconnect, true)
     notify = Keyword.get(opts, :notify)
 
@@ -65,6 +66,7 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
        host_id: host_id,
        host_name: host_name,
        herdr_socket: herdr_socket,
+       herdr_client_socket: herdr_client_socket,
        relay_pid: relay_pid,
        connected: false,
        notify: notify,
@@ -182,7 +184,10 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
   defp handle_client_frame(client_id, raw_frame, state) do
     case Frame.decode_frame(raw_frame) do
       {:ok, {:stream_open, stream_id, "herdr"}} ->
-        open_herdr_stream(client_id, stream_id, state)
+        open_unix_stream(client_id, stream_id, state.herdr_socket, state)
+
+      {:ok, {:stream_open, stream_id, "herdr-client"}} ->
+        open_unix_stream(client_id, stream_id, state.herdr_client_socket, state)
 
       {:ok, {:stream_open, stream_id, other}} ->
         send_stream_error(state, client_id, stream_id, "unsupported tunnel target: #{other}")
@@ -231,10 +236,10 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
     end
   end
 
-  defp open_herdr_stream(client_id, stream_id, state) do
+  defp open_unix_stream(client_id, stream_id, target_path, state) do
     key = {client_id, stream_id}
     state = close_stream(state, key)
-    socket_path = String.to_charlist(state.herdr_socket)
+    socket_path = String.to_charlist(target_path)
 
     case :gen_tcp.connect(
            {:local, socket_path},
@@ -264,11 +269,25 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
           state,
           client_id,
           stream_id,
-          "cannot connect to Herdr socket #{state.herdr_socket}: #{inspect(reason)}"
+          "cannot connect to Herdr socket #{target_path}: #{inspect(reason)}"
         )
 
         state
     end
+  end
+
+  defp derive_client_socket(api_socket_path) do
+    dir = Path.dirname(api_socket_path)
+    base = Path.basename(api_socket_path)
+
+    client_name =
+      if String.ends_with?(base, ".sock") do
+        String.replace_suffix(base, ".sock", "-client.sock")
+      else
+        "herdr-client.sock"
+      end
+
+    Path.join(dir, client_name)
   end
 
   defp send_stream_error(state, client_id, stream_id, message) do

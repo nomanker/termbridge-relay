@@ -54,6 +54,7 @@ enum TerminalLauncher {
         #!/usr/bin/env bash
         rm -f "$0"
         set -euo pipefail
+        unset HERDR HERDR_SESSION HERDR_PANE_ID HERDR_WORKSPACE_ID HERDR_TAB_ID HERDR_SOCKET_PATH
         export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
         export RELAY_URL=\(shellQuote(SettingsStore.normalizeMiddle(config.relayURL)))
         export TB_SECRET=\(shellQuote(config.secret))

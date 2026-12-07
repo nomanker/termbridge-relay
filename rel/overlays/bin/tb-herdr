@@ -55,8 +55,11 @@ HELP
 done
 
 if [ -z "$SOCKET_PATH" ]; then
-  SAFE_HOST="$(printf '%s' "${HOST_ID:-default}" | tr -cs 'A-Za-z0-9_-' '-')"
-  SOCKET_PATH="/tmp/tb-herdr-${SAFE_HOST}-$$.sock"
+  SAFE_HOST="$(printf '%s' "${HOST_ID:-default}" | tr -cs 'A-Za-z0-9_-' '-' | cut -c1-18)"
+  SOCKET_DIR="/tmp/tb-h-${SAFE_HOST}-$$"
+  mkdir -p "$SOCKET_DIR"
+  chmod 700 "$SOCKET_DIR"
+  SOCKET_PATH="${SOCKET_DIR}/herdr.sock"
 fi
 
 export TB_MODE=herdr_proxy
@@ -76,14 +79,15 @@ if ! command -v herdr >/dev/null 2>&1; then
   exit 1
 fi
 
-LOG_FILE="$(mktemp /tmp/tb-herdr-proxy.XXXXXX.log)"
+LOG_FILE="$(mktemp /tmp/tb-herdr-proxy.XXXXXX)"
 "$DIR/termbridge_relay" start >"$LOG_FILE" 2>&1 &
 PROXY_PID=$!
 
 cleanup() {
   kill "$PROXY_PID" 2>/dev/null || true
   wait "$PROXY_PID" 2>/dev/null || true
-  rm -f "$SOCKET_PATH" "$LOG_FILE"
+  rm -f "$SOCKET_PATH" "${SOCKET_PATH%.sock}-client.sock" "$LOG_FILE"
+  if [ -n "${SOCKET_DIR:-}" ]; then rmdir "$SOCKET_DIR" 2>/dev/null || true; fi
 }
 trap cleanup EXIT INT TERM
 
@@ -93,7 +97,7 @@ for _ in $(seq 1 100); do
     cat "$LOG_FILE" >&2
     exit 1
   fi
-  if [ -S "$SOCKET_PATH" ] && grep -q "herdr-proxy] connected" "$LOG_FILE" 2>/dev/null; then
+  if [ -S "$SOCKET_PATH" ] && [ -S "${SOCKET_PATH%.sock}-client.sock" ] && grep -q "herdr-proxy] connected" "$LOG_FILE" 2>/dev/null; then
     READY=1
     break
   fi
