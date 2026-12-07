@@ -26,12 +26,15 @@ final class RelayRuntime: ObservableObject {
     @Published var lastError: String?
     @Published var toastMessage: String?
     @Published var launchAtLogin: Bool = false
+    @Published var activeRemoteHostID: String?
+    @Published var uploadingClipboardImage: Bool = false
 
     private var monitorProcess: Process?
     private var monitorStdinPipe: Pipe?
     private var hostProcess: Process?
     private var hostStdinPipe: Pipe?
     private var herdrCheckTimer: Timer?
+    private var hotKey: GlobalHotKey?
     private var stdoutBuffer = Data()
 
     init() {
@@ -40,6 +43,9 @@ final class RelayRuntime: ObservableObject {
         refreshLocalHerdrStatus()
         startHerdrWatcher()
         applyConfig(restartAll: true)
+        self.hotKey = GlobalHotKey { [weak self] in
+            self?.uploadClipboardImageToRemote()
+        }
     }
 
     // MARK: - Bundled Elixir Release Discovery
@@ -116,9 +122,123 @@ final class RelayRuntime: ObservableObject {
                 targetHostName: host.name,
                 terminal: terminal
             )
-            showToast("已在 \(terminal.rawValue) 中打开 \(host.name)")
+            activeRemoteHostID = host.hostID
+            showToast("已在 \(terminal.rawValue) 中打开 \(host.name)（按 ⌥⌘V 可贴图）")
         } catch {
             lastError = error.localizedDescription
+        }
+    }
+
+    /// Resolves the target remote Herdr host for `Cmd+Option+V` clipboard image paste.
+    var preferredUploadTargetHost: OnlineHost? {
+        let herdrHosts = onlineHosts.filter { $0.hostID.hasPrefix("herdr-") }
+        if let activeID = activeRemoteHostID,
+           let match = herdrHosts.first(where: { $0.hostID == activeID }) {
+            return match
+        }
+        // Prefer another remote Mac first; fall back to local host if testing single-machine.
+        return herdrHosts.first(where: { $0.hostID != config.hostID }) ?? herdrHosts.first
+    }
+
+    /// Reads an image from the local macOS clipboard, uploads it over the Relay
+    /// `upload` stream to the remote Herdr host, and injects the remote path
+    /// directly into the remote Herdr's currently focused pane via `herdr.sock`.
+    func uploadClipboardImageToRemote(targetHost: OnlineHost? = nil) {
+        guard !uploadingClipboardImage else { return }
+        guard config.isConfigured else {
+            NSSound.beep()
+            lastError = "请先配置中继连接"
+            return
+        }
+        guard let host = targetHost ?? preferredUploadTargetHost else {
+            NSSound.beep()
+            lastError = "没有可用的在线 Herdr 主机"
+            return
+        }
+        guard let binDir = relayBinDirectory else {
+            NSSound.beep()
+            lastError = "未找到内置 Elixir 引擎（relay/bin）"
+            return
+        }
+        guard let tempURL = ClipboardImageReader.extractToTempFile() else {
+            NSSound.beep()
+            lastError = "剪贴板里没有图片（请先截屏或复制图片）"
+            return
+        }
+
+        uploadingClipboardImage = true
+        lastError = nil
+        let tbUpload = binDir.appendingPathComponent("tb-upload")
+        let env = relayEnvironment()
+        let targetID = host.hostID
+        let targetName = host.name
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            defer { try? FileManager.default.removeItem(at: tempURL) }
+
+            let proc = Process()
+            proc.executableURL = tbUpload
+            proc.arguments = ["--host", targetID, "--file", tempURL.path]
+            proc.environment = env
+
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            proc.standardOutput = outPipe
+            proc.standardError = errPipe
+
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                let outStr = String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let lastLine = outStr.split(separator: "\n").last.map(String.init) ?? ""
+
+                if let lineData = lastLine.data(using: .utf8),
+                   let json = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+                   let ok = json["ok"] as? Bool {
+                    if ok, let path = json["path"] as? String {
+                        let pasted = (json["pasted"] as? Bool) ?? false
+                        let paneID = json["pane_id"] as? String
+                        await MainActor.run {
+                            guard let self else { return }
+                            self.uploadingClipboardImage = false
+                            self.activeRemoteHostID = targetID
+                            NSSound(named: "Pop")?.play()
+                            if pasted, let paneID {
+                                self.showToast("已将图片路径写入 \(targetName) (\(paneID))")
+                            } else {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(path, forType: .string)
+                                self.showToast("已上传到 \(targetName)，远端路径已复制")
+                            }
+                        }
+                    } else {
+                        let errMsg = (json["error"] as? String) ?? "远端主机拒绝上传"
+                        await MainActor.run {
+                            guard let self else { return }
+                            self.uploadingClipboardImage = false
+                            NSSound.beep()
+                            self.lastError = "图片上传失败：\(errMsg)"
+                        }
+                    }
+                } else {
+                    let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    await MainActor.run {
+                        guard let self else { return }
+                        self.uploadingClipboardImage = false
+                        NSSound.beep()
+                        self.lastError = "图片上传失败：\(errStr.isEmpty ? "exit \(proc.terminationStatus)" : errStr)"
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    guard let self else { return }
+                    self.uploadingClipboardImage = false
+                    NSSound.beep()
+                    self.lastError = "启动上传失败：\(error.localizedDescription)"
+                }
+            }
         }
     }
 
@@ -163,6 +283,8 @@ final class RelayRuntime: ObservableObject {
     }
 
     func shutdown() {
+        hotKey?.unregister()
+        hotKey = nil
         herdrCheckTimer?.invalidate()
         stopHostBridge()
         stopMonitor()

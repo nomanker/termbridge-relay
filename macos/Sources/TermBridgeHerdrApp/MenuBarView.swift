@@ -180,6 +180,17 @@ struct MenuBarView: View {
                                     .lineLimit(1)
                             }
                             Spacer()
+                            if isHerdrHost {
+                                Button {
+                                    runtime.uploadClipboardImageToRemote(targetHost: host)
+                                } label: {
+                                    Image(systemName: "photo.badge.arrow.up")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(runtime.uploadingClipboardImage)
+                                .help("将剪贴板图片上传并插入 \(host.name) 的当前 Pane（全局快捷键 ⌥⌘V）")
+                            }
                             Button("用 Herdr 打开") {
                                 runtime.openRemoteHerdr(host: host)
                             }
@@ -190,6 +201,30 @@ struct MenuBarView: View {
                         .padding(8)
                         .background(Color.primary.opacity(0.05))
                         .cornerRadius(8)
+                    }
+
+                    if let target = runtime.preferredUploadTargetHost {
+                        Button {
+                            runtime.uploadClipboardImageToRemote(targetHost: target)
+                        } label: {
+                            HStack(spacing: 6) {
+                                if runtime.uploadingClipboardImage {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Image(systemName: "photo.on.rectangle.angled")
+                                }
+                                Text(runtime.uploadingClipboardImage ? "正在上传剪贴板图片..." : "传剪贴板图片到 \(target.name)")
+                                    .lineLimit(1)
+                                Spacer()
+                                Text("⌥⌘V")
+                                    .font(.caption.monospaced())
+                                    .foregroundColor(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .controlSize(.small)
+                        .disabled(runtime.uploadingClipboardImage)
                     }
                 }
             }

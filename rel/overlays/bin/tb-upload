@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Uploads a local image file to a remote Herdr Host via the Relay `upload`
+# stream and optionally injects the remote path into the remote Herdr's
+# currently focused pane. Outputs one JSON line on stdout.
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --relay)    export RELAY_URL="$2"; shift 2 ;;
+    --secret)   export TB_SECRET="$2"; shift 2 ;;
+    --pin)      export TB_TLS_PIN="$2"; shift 2 ;;
+    --host)     export TB_TARGET_HOST="$2"; shift 2 ;;
+    --file)     export TB_UPLOAD_FILE="$2"; shift 2 ;;
+    --no-paste) export TB_UPLOAD_PASTE=0; shift ;;
+    *) shift ;;
+  esac
+done
+
+export LANG="${LANG:-en_US.UTF-8}"
+export LC_ALL="${LC_ALL:-en_US.UTF-8}"
+export RELEASE_DISTRIBUTION=none
+export RELEASE_TMP="${RELEASE_TMP:-${TMPDIR:-/tmp}/tb-upload-erl-$$}"
+mkdir -p "$RELEASE_TMP"
+exec "$DIR/termbridge_relay" eval "TermbridgeRelay.Herdr.UploadClient.cli()"
