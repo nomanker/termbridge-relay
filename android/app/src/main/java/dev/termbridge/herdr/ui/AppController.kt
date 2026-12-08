@@ -577,6 +577,36 @@ class AppController(
         }
     }
 
+    fun closeWorkspace(workspaceId: String) {
+        val hostId = _uiState.value.selectedHostId ?: return
+        scope.launch(Dispatchers.IO) {
+            try {
+                val rpc = getOrCreateRpc(hostId)
+                rpc.closeWorkspace(workspaceId)
+                lastSnapshotEtag = null
+                loadSnapshot(hostId, showSpinner = false)
+            } catch (e: Exception) {
+                resetRpcIfBroken(hostId)
+                _uiState.update { it.copy(snapshotError = "删除工作区失败: ${e.message ?: "未知错误"}") }
+            }
+        }
+    }
+
+    fun closeTab(pane: HerdrPane) {
+        val hostId = _uiState.value.selectedHostId ?: return
+        scope.launch(Dispatchers.IO) {
+            try {
+                val rpc = getOrCreateRpc(hostId)
+                rpc.closeTabOrPane(pane.tabId, pane.paneId)
+                lastSnapshotEtag = null
+                loadSnapshot(hostId, showSpinner = false)
+            } catch (e: Exception) {
+                resetRpcIfBroken(hostId)
+                _uiState.update { it.copy(snapshotError = "删除 Tab 失败: ${e.message ?: "未知错误"}") }
+            }
+        }
+    }
+
     fun openPane(pane: HerdrPane) {
         val host = _uiState.value.selectedHost ?: return
         val queued = _uiState.value.queuedSharedImages

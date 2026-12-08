@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
@@ -34,6 +35,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -42,8 +44,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -75,15 +80,19 @@ fun WorkspacesScreen(
     onOpenPane: (HerdrPane) -> Unit,
     onCreateWorkspace: (label: String, cwd: String) -> Unit,
     onRenameWorkspace: (workspaceId: String, newLabel: String) -> Unit,
+    onCloseWorkspace: (workspaceId: String) -> Unit,
     onCreateTab: (workspaceId: String, label: String, cwd: String) -> Unit,
     onRenameTab: (pane: HerdrPane, newLabel: String) -> Unit,
+    onCloseTab: (pane: HerdrPane) -> Unit,
     onClearSharedImages: () -> Unit,
     onInstallUpdate: () -> Unit,
 ) {
     var showCreateWorkspaceDialog by remember { mutableStateOf(false) }
     var renameWorkspaceTarget by remember { mutableStateOf<HerdrWorkspace?>(null) }
+    var deleteWorkspaceTarget by remember { mutableStateOf<HerdrWorkspace?>(null) }
     var createTabWorkspace by remember { mutableStateOf<HerdrWorkspace?>(null) }
     var renameTabTarget by remember { mutableStateOf<HerdrPane?>(null) }
+    var deleteTabTarget by remember { mutableStateOf<HerdrPane?>(null) }
     val activeUrlForHost = state.discovery.resolvedRelayUrl.ifBlank { state.config.relayUrl }
     val relayDisplay = state.discovery.relayName.ifBlank {
         runCatching { URI(activeUrlForHost).host }.getOrNull().orEmpty().ifBlank { "Relay" }
@@ -413,8 +422,10 @@ fun WorkspacesScreen(
                                 workspace = workspace,
                                 onOpenPane = onOpenPane,
                                 onRenameWorkspace = { renameWorkspaceTarget = workspace },
+                                onRequestDeleteWorkspace = { deleteWorkspaceTarget = workspace },
                                 onCreateTab = { createTabWorkspace = workspace },
                                 onRenameTab = { pane -> renameTabTarget = pane },
+                                onRequestDeleteTab = { pane -> deleteTabTarget = pane },
                             )
                         }
                         item { Spacer(modifier = Modifier.height(12.dp)) }
@@ -566,15 +577,70 @@ fun WorkspacesScreen(
             },
         )
     }
+
+    deleteTabTarget?.let { pane ->
+        AlertDialog(
+            onDismissRequest = { deleteTabTarget = null },
+            containerColor = HerdrColors.Surface,
+            title = { Text("关闭 Tab？", color = HerdrColors.TextPrimary, fontSize = 16.sp) },
+            text = {
+                Text(
+                    text = "确定关闭「${pane.displayTitle}」（${pane.paneId}）吗？该终端内正在运行的进程会被终止。",
+                    color = HerdrColors.TextSecondary,
+                    fontSize = 13.5.sp,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        deleteTabTarget = null
+                        onCloseTab(pane)
+                    },
+                ) { Text("关闭", color = HerdrColors.Red) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTabTarget = null }) { Text("取消") }
+            },
+        )
+    }
+
+    deleteWorkspaceTarget?.let { ws ->
+        AlertDialog(
+            onDismissRequest = { deleteWorkspaceTarget = null },
+            containerColor = HerdrColors.Surface,
+            title = { Text("关闭工作区？", color = HerdrColors.TextPrimary, fontSize = 16.sp) },
+            text = {
+                Text(
+                    text = "确定关闭工作区「${ws.label}」及其中的 ${ws.panes.size} 个 Tab 吗？",
+                    color = HerdrColors.TextSecondary,
+                    fontSize = 13.5.sp,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        deleteWorkspaceTarget = null
+                        onCloseWorkspace(ws.workspaceId)
+                    },
+                ) { Text("关闭工作区", color = HerdrColors.Red) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteWorkspaceTarget = null }) { Text("取消") }
+            },
+        )
+    }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun WorkspaceCard(
     workspace: HerdrWorkspace,
     onOpenPane: (HerdrPane) -> Unit,
     onRenameWorkspace: () -> Unit,
+    onRequestDeleteWorkspace: () -> Unit,
     onCreateTab: () -> Unit,
     onRenameTab: (HerdrPane) -> Unit,
+    onRequestDeleteTab: (HerdrPane) -> Unit,
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = HerdrColors.Surface),
@@ -583,58 +649,75 @@ private fun WorkspaceCard(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(HerdrColors.SurfaceElevated.copy(alpha = 0.65f))
-                    .padding(start = 14.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            val wsSwipeState = rememberSwipeToDismissBoxState(
+                confirmValueChange = { value ->
+                    if (value == SwipeToDismissBoxValue.EndToStart) {
+                        onRequestDeleteWorkspace()
+                    }
+                    false
+                },
+            )
+            SwipeToDismissBox(
+                state = wsSwipeState,
+                enableDismissFromStartToEnd = false,
+                enableDismissFromEndToStart = true,
+                backgroundContent = {
+                    SwipeDeleteBackground(label = "删除工作区")
+                },
             ) {
-                Text(
-                    text = workspace.label,
-                    color = HerdrColors.TextPrimary,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                IconButton(
-                    onClick = onRenameWorkspace,
-                    modifier = Modifier.size(32.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Edit,
-                        contentDescription = "重命名工作区",
-                        tint = HerdrColors.TextSecondary,
-                        modifier = Modifier.size(16.dp),
-                    )
-                }
-                Spacer(modifier = Modifier.width(4.dp))
-                Surface(
-                    color = HerdrColors.Accent.copy(alpha = 0.16f),
-                    shape = RoundedCornerShape(999.dp),
+                Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .clickable(onClick = onCreateTab),
+                        .fillMaxWidth()
+                        .background(HerdrColors.SurfaceElevated)
+                        .padding(start = 14.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                    Text(
+                        text = workspace.label,
+                        color = HerdrColors.TextPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    IconButton(
+                        onClick = onRenameWorkspace,
+                        modifier = Modifier.size(32.dp),
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Add,
-                            contentDescription = null,
-                            tint = HerdrColors.Accent,
-                            modifier = Modifier.size(14.dp),
+                            imageVector = Icons.Default.Edit,
+                            contentDescription = "重命名工作区",
+                            tint = HerdrColors.TextSecondary,
+                            modifier = Modifier.size(16.dp),
                         )
-                        Text(
-                            text = "Tab",
-                            color = HerdrColors.Accent,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Surface(
+                        color = HerdrColors.Accent.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable(onClick = onCreateTab),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = null,
+                                tint = HerdrColors.Accent,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = "Tab",
+                                color = HerdrColors.Accent,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
                     }
                 }
             }
@@ -643,12 +726,60 @@ private fun WorkspaceCard(
                 if (index > 0) {
                     HorizontalDivider(color = HerdrColors.Border.copy(alpha = 0.6f))
                 }
-                PaneRow(
-                    pane = pane,
-                    onClick = { onOpenPane(pane) },
-                    onRename = { onRenameTab(pane) },
+                val paneSwipeState = rememberSwipeToDismissBoxState(
+                    confirmValueChange = { value ->
+                        if (value == SwipeToDismissBoxValue.EndToStart) {
+                            onRequestDeleteTab(pane)
+                        }
+                        false
+                    },
                 )
+                SwipeToDismissBox(
+                    state = paneSwipeState,
+                    enableDismissFromStartToEnd = false,
+                    enableDismissFromEndToStart = true,
+                    backgroundContent = {
+                        SwipeDeleteBackground(label = "关闭 Tab")
+                    },
+                ) {
+                    Box(modifier = Modifier.background(HerdrColors.Surface)) {
+                        PaneRow(
+                            pane = pane,
+                            onClick = { onOpenPane(pane) },
+                            onRename = { onRenameTab(pane) },
+                        )
+                    }
+                }
             }
+        }
+    }
+}
+
+@Composable
+private fun SwipeDeleteBackground(label: String) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(HerdrColors.Red.copy(alpha = 0.85f))
+            .padding(horizontal = 18.dp),
+        contentAlignment = Alignment.CenterEnd,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.Delete,
+                contentDescription = label,
+                tint = Color.White,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = label,
+                color = Color.White,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
         }
     }
 }

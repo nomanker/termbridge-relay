@@ -223,6 +223,23 @@ class HerdrRpcClient(
         HerdrParser.checkOk(resp)
     }
 
+    suspend fun closeWorkspace(workspaceId: String) {
+        val resp = call(
+            "workspace.close",
+            JSONObject().put("workspace_id", workspaceId),
+        )
+        HerdrParser.checkOk(resp)
+    }
+
+    suspend fun closeTabOrPane(tabId: String?, paneId: String) {
+        val resp = if (!tabId.isNullOrBlank()) {
+            call("tab.close", JSONObject().put("tab_id", tabId))
+        } else {
+            call("pane.close", JSONObject().put("pane_id", paneId))
+        }
+        HerdrParser.checkOk(resp)
+    }
+
     suspend fun uploadImage(bytes: ByteArray, mime: String, name: String): String {
         val header = JSONObject()
             .put("mime", mime)

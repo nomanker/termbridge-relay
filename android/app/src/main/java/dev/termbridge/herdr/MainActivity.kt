@@ -115,8 +115,10 @@ class MainActivity : ComponentActivity() {
                         onOpenPane = { controller.openPane(it) },
                         onCreateWorkspace = { label, cwd -> controller.createWorkspace(label, cwd) },
                         onRenameWorkspace = { id, label -> controller.renameWorkspace(id, label) },
+                        onCloseWorkspace = { id -> controller.closeWorkspace(id) },
                         onCreateTab = { wsId, label, cwd -> controller.createTab(wsId, label, cwd) },
                         onRenameTab = { pane, label -> controller.renameTab(pane, label) },
+                        onCloseTab = { pane -> controller.closeTab(pane) },
                         onClearSharedImages = { controller.clearQueuedSharedImages() },
                         onInstallUpdate = {
                             controller.downloadAndInstallUpdate(this) {
