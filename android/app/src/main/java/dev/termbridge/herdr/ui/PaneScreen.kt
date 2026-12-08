@@ -128,6 +128,8 @@ private val QUICK_KEYS = listOf(
 fun PaneScreen(
     viewer: PaneViewerState,
     onBack: () -> Unit,
+    onToggleChatMode: () -> Unit,
+    onLoadMoreChat: () -> Unit,
     onToggleCompactMobile: () -> Unit,
     onToggleMobileWidth: (Int) -> Unit,
     onToggleMode: () -> Unit,
@@ -371,64 +373,98 @@ fun PaneScreen(
             }
         }
 
-        // Sub-toolbar: view badge + extracted footer hint + font zoom
+        // Sub-toolbar: Chat/Terminal switcher + view badge + mobile-width pill + font zoom
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(HerdrColors.SurfaceElevated.copy(alpha = 0.55f))
-                .padding(horizontal = 12.dp, vertical = 5.dp),
+                .padding(horizontal = 10.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            val modeText = buildString {
-                if (viewer.mode == PaneReadMode.LIVE) {
-                    append("● 实时 (${viewer.historyLines}行)")
-                } else {
-                    append("历史 (${viewer.historyLines}行)")
+            Surface(
+                color = if (viewer.chatMode) HerdrColors.Accent.copy(alpha = 0.22f) else HerdrColors.Surface,
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(
+                    1.dp,
+                    if (viewer.chatMode) HerdrColors.Accent.copy(alpha = 0.75f) else HerdrColors.Border,
+                ),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .clickable { onToggleChatMode() },
+            ) {
+                Text(
+                    text = if (viewer.chatMode) "对话 ✓" else "对话",
+                    color = if (viewer.chatMode) HerdrColors.Accent else HerdrColors.TextPrimary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 2.5.dp),
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            val modeText = if (viewer.chatMode) {
+                val snap = viewer.chatSnapshot
+                buildString {
+                    append(snap?.provider?.takeIf { it.isNotBlank() }?.uppercase() ?: "对话")
+                    if (snap != null && snap.state == "ready") {
+                        append(" · ${snap.messages.size}/${snap.total}条")
+                    } else if (snap?.state == "pending") {
+                        append(" · 新会话")
+                    }
                 }
-                append(if (viewer.compactMobile) " · 精简" else " · 原始 ${viewer.pane.cols}×${viewer.pane.rows}")
-                viewer.mobileDocument.footerHint?.takeIf { viewer.compactMobile }?.let {
-                    append(" · ")
-                    append(it)
+            } else {
+                buildString {
+                    if (viewer.mode == PaneReadMode.LIVE) {
+                        append("● 实时 (${viewer.historyLines}行)")
+                    } else {
+                        append("历史 (${viewer.historyLines}行)")
+                    }
+                    append(if (viewer.compactMobile) " · 精简" else " · 原始 ${viewer.pane.cols}×${viewer.pane.rows}")
+                    viewer.mobileDocument.footerHint?.takeIf { viewer.compactMobile }?.let {
+                        append(" · ")
+                        append(it)
+                    }
                 }
             }
             Text(
                 text = modeText,
-                color = if (viewer.mode == PaneReadMode.LIVE) HerdrColors.TextSecondary else HerdrColors.Accent,
+                color = if (viewer.mode == PaneReadMode.LIVE || viewer.chatMode) HerdrColors.TextSecondary else HerdrColors.Accent,
                 fontSize = 11.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            Spacer(modifier = Modifier.width(6.dp))
-            val widthPillText = when {
-                viewer.mobileWidthUpdating -> "调整中…"
-                viewer.mobileWidthActive -> "手机宽 ${viewer.mobileWidthCols ?: idealMobileCols}列"
-                else -> "手机宽"
-            }
-            Surface(
-                color = if (viewer.mobileWidthActive) {
-                    HerdrColors.Accent.copy(alpha = 0.18f)
-                } else {
-                    HerdrColors.Surface
-                },
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(
-                    1.dp,
-                    if (viewer.mobileWidthActive) HerdrColors.Accent.copy(alpha = 0.65f) else HerdrColors.Border,
-                ),
-                modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .clickable(enabled = !viewer.mobileWidthUpdating) {
-                        onToggleMobileWidth(idealMobileCols)
+            if (!viewer.chatMode) {
+                Spacer(modifier = Modifier.width(6.dp))
+                val widthPillText = when {
+                    viewer.mobileWidthUpdating -> "调整中…"
+                    viewer.mobileWidthActive -> "手机宽 ${viewer.mobileWidthCols ?: idealMobileCols}列"
+                    else -> "手机宽"
+                }
+                Surface(
+                    color = if (viewer.mobileWidthActive) {
+                        HerdrColors.Accent.copy(alpha = 0.18f)
+                    } else {
+                        HerdrColors.Surface
                     },
-            ) {
-                Text(
-                    text = widthPillText,
-                    color = if (viewer.mobileWidthActive) HerdrColors.Accent else HerdrColors.TextSecondary,
-                    fontSize = 10.5.sp,
-                    fontWeight = if (viewer.mobileWidthActive) FontWeight.SemiBold else FontWeight.Medium,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                )
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (viewer.mobileWidthActive) HerdrColors.Accent.copy(alpha = 0.65f) else HerdrColors.Border,
+                    ),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(enabled = !viewer.mobileWidthUpdating) {
+                            onToggleMobileWidth(idealMobileCols)
+                        },
+                ) {
+                    Text(
+                        text = widthPillText,
+                        color = if (viewer.mobileWidthActive) HerdrColors.Accent else HerdrColors.TextSecondary,
+                        fontSize = 10.5.sp,
+                        fontWeight = if (viewer.mobileWidthActive) FontWeight.SemiBold else FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                }
             }
             Spacer(modifier = Modifier.width(4.dp))
             Text(
@@ -477,7 +513,18 @@ fun PaneScreen(
                 .fillMaxWidth()
                 .background(HerdrColors.Background),
         ) {
-            if (viewer.loading && viewer.rawText.isEmpty()) {
+            if (viewer.chatMode) {
+                AgentChatViewport(
+                    snapshot = viewer.chatSnapshot,
+                    loading = viewer.chatLoading,
+                    pendingMessage = viewer.pendingChatMessage,
+                    fontSizeSp = viewer.fontSizeSp,
+                    onSwitchToTerminal = onToggleChatMode,
+                    onLoadEarlier = onLoadMoreChat,
+                    onClickUrl = currentUrlClick,
+                    onClickFile = currentFileClick,
+                )
+            } else if (viewer.loading && viewer.rawText.isEmpty()) {
                 CircularProgressIndicator(
                     color = HerdrColors.Accent,
                     modifier = Modifier.align(Alignment.Center),
@@ -607,8 +654,8 @@ fun PaneScreen(
                 }
             }
 
-            // Floating "Jump to bottom" pill when user scrolled up
-            if (verticalScroll.maxValue - verticalScroll.value > 260) {
+            // Floating "Jump to bottom" pill when user scrolled up (terminal mode)
+            if (!viewer.chatMode && verticalScroll.maxValue - verticalScroll.value > 260) {
                 Surface(
                     color = HerdrColors.SurfaceElevated.copy(alpha = 0.94f),
                     shape = RoundedCornerShape(999.dp),
@@ -647,31 +694,33 @@ fun PaneScreen(
 
         HorizontalDivider(color = HerdrColors.Border)
 
-        // Quick-key bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(HerdrColors.Surface)
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 10.dp, vertical = 7.dp),
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-        ) {
-            for (qk in QUICK_KEYS) {
-                Surface(
-                    color = if (qk.danger) HerdrColors.Red.copy(alpha = 0.18f) else HerdrColors.SurfaceElevated,
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { onSendKey(qk.herdrKey) },
-                ) {
-                    Text(
-                        text = qk.label,
-                        color = if (qk.danger) HerdrColors.Red else HerdrColors.TextPrimary,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
-                    )
+        // Quick-key bar (terminal mode only; chat mode keeps a clean native composer)
+        if (!viewer.chatMode) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(HerdrColors.Surface)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                for (qk in QUICK_KEYS) {
+                    Surface(
+                        color = if (qk.danger) HerdrColors.Red.copy(alpha = 0.18f) else HerdrColors.SurfaceElevated,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onSendKey(qk.herdrKey) },
+                    ) {
+                        Text(
+                            text = qk.label,
+                            color = if (qk.danger) HerdrColors.Red else HerdrColors.TextPrimary,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                        )
+                    }
                 }
             }
         }

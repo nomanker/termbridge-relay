@@ -253,6 +253,23 @@ class HerdrRpcClient(
     suspend fun restorePaneWidth(paneId: String): PaneWidthStatus =
         callPaneWidth(JSONObject().put("action", "restore").put("pane_id", paneId))
 
+    suspend fun readAgentChat(
+        paneId: String,
+        limit: Int = 60,
+        ifNoneMatch: String? = null,
+    ): SmartAgentChatResult {
+        val smart = tunnel.requestAgentChat(paneId = paneId, limit = limit, ifNoneMatch = ifNoneMatch)
+        if (smart.notModified) {
+            return SmartAgentChatResult(notModified = true, etag = smart.etag, snapshot = null)
+        }
+        val body = smart.body ?: throw IllegalStateException("远端返回空对话数据")
+        return SmartAgentChatResult(
+            notModified = false,
+            etag = smart.etag,
+            snapshot = AgentChatParser.parse(JSONObject(body)),
+        )
+    }
+
     private suspend fun callPaneWidth(req: JSONObject): PaneWidthStatus {
         val raw = tunnel.requestNdjson(req.toString(), timeoutMs = 8_000L, target = "pane-width")
         val resp = JSONObject(raw)

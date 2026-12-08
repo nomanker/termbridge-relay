@@ -135,6 +135,8 @@ class MainActivity : ComponentActivity() {
                             PaneScreen(
                                 viewer = viewer,
                                 onBack = { controller.closePane() },
+                                onToggleChatMode = { controller.toggleChatMode() },
+                                onLoadMoreChat = { controller.loadMoreChatMessages() },
                                 onToggleCompactMobile = { controller.toggleCompactMobile() },
                                 onToggleMobileWidth = { cols -> controller.toggleMobileWidth(cols) },
                                 onToggleMode = { controller.togglePaneMode() },

@@ -14,6 +14,7 @@ import dev.termbridge.herdr.data.PairingConfig
 import dev.termbridge.herdr.data.PairingStore
 import dev.termbridge.herdr.data.ProfileStoreState
 import dev.termbridge.herdr.data.SavedRemoteFile
+import dev.termbridge.herdr.herdr.AgentChatSnapshot
 import dev.termbridge.herdr.herdr.AnsiParser
 import dev.termbridge.herdr.herdr.DetectedFile
 import dev.termbridge.herdr.herdr.FilePathDetector
@@ -100,6 +101,11 @@ data class PaneViewerState(
     val mobileWidthCols: Int? = null,
     val desktopCols: Int? = null,
     val mobileWidthUpdating: Boolean = false,
+    val chatMode: Boolean = false,
+    val chatSnapshot: AgentChatSnapshot? = null,
+    val chatLoading: Boolean = false,
+    val chatLimit: Int = 60,
+    val pendingChatMessage: String? = null,
 )
 
 data class AppUiState(
@@ -140,6 +146,7 @@ class AppController(
     @Volatile private var inForeground: Boolean = true
     @Volatile private var lastSnapshotEtag: String? = null
     @Volatile private var lastPaneEtag: String? = null
+    @Volatile private var lastChatEtag: String? = null
     @Volatile private var paneIdleStreak: Int = 0
     private var activeRpc: HerdrRpcClient? = null
     private var snapshotPollJob: Job? = null
@@ -574,6 +581,7 @@ class AppController(
         val host = _uiState.value.selectedHost ?: return
         val queued = _uiState.value.queuedSharedImages
         lastPaneEtag = null
+        lastChatEtag = null
         paneIdleStreak = 0
         _uiState.update {
             it.copy(
@@ -618,6 +626,48 @@ class AppController(
         _uiState.update { state ->
             val v = state.paneViewer ?: return@update state
             state.copy(paneViewer = v.copy(compactMobile = !v.compactMobile))
+        }
+        refreshPaneNow()
+    }
+
+    fun toggleChatMode() {
+        val viewer = _uiState.value.paneViewer ?: return
+        val nextChat = !viewer.chatMode
+        lastPaneEtag = null
+        lastChatEtag = null
+        paneIdleStreak = 0
+        _uiState.update { state ->
+            val v = state.paneViewer ?: return@update state
+            state.copy(
+                paneViewer = v.copy(
+                    chatMode = nextChat,
+                    chatLoading = nextChat && v.chatSnapshot == null,
+                    error = null,
+                )
+            )
+        }
+        if (nextChat) {
+            if (panePollJob == null || !panePollJob!!.isActive) {
+                startPanePolling(viewer.host.hostId, viewer.pane.paneId)
+            } else {
+                refreshPaneNow()
+            }
+        } else {
+            refreshPaneNow()
+        }
+    }
+
+    fun loadMoreChatMessages() {
+        val viewer = _uiState.value.paneViewer ?: return
+        val nextLimit = when {
+            viewer.chatLimit < 120 -> 120
+            viewer.chatLimit < 200 -> 200
+            else -> 200
+        }
+        lastChatEtag = null
+        _uiState.update { state ->
+            val v = state.paneViewer ?: return@update state
+            state.copy(paneViewer = v.copy(chatLimit = nextLimit, chatLoading = true))
         }
         refreshPaneNow()
     }
@@ -753,9 +803,14 @@ class AppController(
     fun refreshPaneNow() {
         val viewer = _uiState.value.paneViewer ?: return
         lastPaneEtag = null
+        lastChatEtag = null
         paneIdleStreak = 0
         scope.launch(Dispatchers.IO) {
-            fetchPaneOnce(viewer.host.hostId, viewer.pane.paneId, viewer.mode, viewer.historyLines)
+            if (viewer.chatMode) {
+                fetchAgentChatOnce(viewer.host.hostId, viewer.pane.paneId, viewer.chatLimit)
+            } else {
+                fetchPaneOnce(viewer.host.hostId, viewer.pane.paneId, viewer.mode, viewer.historyLines)
+            }
         }
     }
 
@@ -1006,14 +1061,27 @@ class AppController(
             }
             try {
                 val rpc = getOrCreateRpc(viewer.host.hostId)
+                if (viewer.chatMode && finalPayload.isNotBlank()) {
+                    _uiState.update { s ->
+                        s.paneViewer?.let { s.copy(paneViewer = it.copy(pendingChatMessage = finalPayload)) } ?: s
+                    }
+                }
                 rpc.sendText(viewer.pane.paneId, finalPayload, pressEnter)
                 paneIdleStreak = 0
-                delay(150)
-                fetchPaneOnce(viewer.host.hostId, viewer.pane.paneId, viewer.mode, viewer.historyLines)
+                lastChatEtag = null
+                delay(200)
+                if (_uiState.value.paneViewer?.chatMode == true) {
+                    val limit = _uiState.value.paneViewer?.chatLimit ?: 60
+                    fetchAgentChatOnce(viewer.host.hostId, viewer.pane.paneId, limit)
+                } else {
+                    fetchPaneOnce(viewer.host.hostId, viewer.pane.paneId, viewer.mode, viewer.historyLines)
+                }
             } catch (e: Exception) {
                 resetRpcIfBroken(viewer.host.hostId)
                 _uiState.update { s ->
-                    s.paneViewer?.let { s.copy(paneViewer = it.copy(error = e.message ?: "发送失败")) } ?: s
+                    s.paneViewer?.let {
+                        s.copy(paneViewer = it.copy(error = e.message ?: "发送失败", pendingChatMessage = null))
+                    } ?: s
                 }
             } finally {
                 _uiState.update { s ->
@@ -1119,8 +1187,13 @@ class AppController(
         paneIdleStreak = 0
         panePollJob = scope.launch(Dispatchers.IO) {
             while (isActive) {
-                val lines = _uiState.value.paneViewer?.historyLines ?: 200
-                val changed = fetchPaneOnce(hostId, paneId, PaneReadMode.LIVE, lines)
+                val viewer = _uiState.value.paneViewer
+                val changed = if (viewer?.chatMode == true) {
+                    fetchAgentChatOnce(hostId, paneId, viewer.chatLimit)
+                } else {
+                    val lines = viewer?.historyLines ?: 200
+                    fetchPaneOnce(hostId, paneId, PaneReadMode.LIVE, lines)
+                }
                 if (changed) {
                     paneIdleStreak = 0
                 } else {
@@ -1183,6 +1256,62 @@ class AppController(
                     snapshotError = e.message ?: "读取 Herdr 工作区失败",
                 )
             }
+        }
+    }
+
+    private suspend fun fetchAgentChatOnce(hostId: String, paneId: String, limit: Int): Boolean {
+        try {
+            val rpc = getOrCreateRpc(hostId)
+            val smart = rpc.readAgentChat(paneId = paneId, limit = limit, ifNoneMatch = lastChatEtag)
+            if (smart.etag != null) {
+                lastChatEtag = smart.etag
+            }
+            if (smart.notModified) {
+                _uiState.update { state ->
+                    val v = state.paneViewer ?: return@update state
+                    if (v.pane.paneId != paneId) state else state.copy(paneViewer = v.copy(chatLoading = false))
+                }
+                return false
+            }
+            val snap = smart.snapshot ?: return false
+            _uiState.update { state ->
+                val v = state.paneViewer ?: return@update state
+                if (v.pane.paneId != paneId) return@update state
+                val pending = v.pendingChatMessage
+                val observed = !pending.isNullOrBlank() && snap.messages.takeLast(4).any { msg ->
+                    msg.role == "user" && msg.blocks.any { b ->
+                        b is dev.termbridge.herdr.herdr.AgentChatBlock.Text &&
+                            (b.text.contains(pending.trim()) || pending.trim().contains(b.text.trim()))
+                    }
+                }
+                state.copy(
+                    paneViewer = v.copy(
+                        chatSnapshot = snap,
+                        chatLoading = false,
+                        pendingChatMessage = if (observed) null else pending,
+                        error = null,
+                    )
+                )
+            }
+            return true
+        } catch (e: Exception) {
+            val raw = e.message ?: "读取对话记录失败"
+            val friendly = if (raw.contains("unsupported tunnel target", ignoreCase = true)) {
+                "Mac 端版本较旧，请先将 Mac 版更新至 v0.10.8+"
+            } else {
+                raw
+            }
+            _uiState.update { state ->
+                val v = state.paneViewer ?: return@update state
+                if (v.pane.paneId != paneId) return@update state
+                state.copy(
+                    paneViewer = v.copy(
+                        chatLoading = false,
+                        error = friendly,
+                    )
+                )
+            }
+            return false
         }
     }
 

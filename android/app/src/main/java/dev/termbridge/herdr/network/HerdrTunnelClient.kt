@@ -354,6 +354,55 @@ class HerdrTunnelClient(
         }
     }
 
+    /**
+     * Fetches normalized Agent Chat timeline (`"agent-chat"` stream) with ETag + Gzip.
+     */
+    suspend fun requestAgentChat(
+        paneId: String,
+        limit: Int = 60,
+        ifNoneMatch: String? = null,
+        timeoutMs: Long = 12_000L,
+    ): SmartRpcResponse {
+        if (closed) throw IllegalStateException("隧道已断开")
+        awaitReady(minOf(timeoutMs, 8_000L))
+        val ws = webSocket ?: throw IllegalStateException("WebSocket 不可用")
+
+        val streamId = nextStreamId.getAndIncrement()
+        val stream = PendingSmartStream()
+        pendingSmartStreams[streamId] = stream
+
+        try {
+            if (!ws.send(Frame.encodeStreamOpen(streamId, "agent-chat").toByteString())) {
+                throw IllegalStateException("发送 agent-chat stream_open 失败")
+            }
+            withTimeout(minOf(timeoutMs, 5_000L)) {
+                stream.openDeferred.await()
+            }
+
+            val req = JSONObject()
+                .put("pane_id", paneId)
+                .put("limit", limit)
+                .put("gzip", true)
+            if (!ifNoneMatch.isNullOrBlank()) {
+                req.put("if_none_match", ifNoneMatch)
+            }
+            val payload = (req.toString() + "\n").toByteArray(StandardCharsets.UTF_8)
+            if (!ws.send(Frame.encodeStreamData(streamId, payload).toByteString()) ||
+                !ws.send(Frame.encodeStreamHalfClose(streamId).toByteString())
+            ) {
+                throw IllegalStateException("发送 agent-chat 请求失败")
+            }
+
+            val raw = withTimeout(timeoutMs) { stream.rawDeferred.await() }
+            return decodeSmartResponse(raw)
+        } catch (e: TimeoutCancellationException) {
+            ws.send(Frame.encodeStreamClose(streamId).toByteString())
+            throw IllegalStateException("获取对话记录超时", e)
+        } finally {
+            pendingSmartStreams.remove(streamId)
+        }
+    }
+
     private fun decodeSmartResponse(raw: ByteArray): SmartRpcResponse {
         var nl = -1
         for (i in raw.indices) {
