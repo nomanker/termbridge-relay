@@ -49,6 +49,9 @@ import dev.termbridge.herdr.network.VncTunnelClient
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val VNC_TAG = "TermBridgeVNC"
 private const val VNC_PREFS = "termbridge_vnc_creds"
@@ -131,6 +134,8 @@ class RemoteDesktopActivity : Activity() {
     private var authError: String? = null
     private var pageReady: Boolean = false
     private var destroyed: Boolean = false
+    private val pendingRxChunks = ConcurrentLinkedQueue<ByteArray>()
+    private val rxDrainScheduled = AtomicBoolean(false)
 
     private fun dp(value: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
@@ -251,6 +256,7 @@ class RemoteDesktopActivity : Activity() {
 
     override fun onDestroy() {
         destroyed = true
+        pendingRxChunks.clear()
         loginDialog?.dismiss()
         loginDialog = null
         tunnel?.close()
@@ -379,7 +385,7 @@ class RemoteDesktopActivity : Activity() {
     private fun updateToolbarToggles() {
         viewOnlyBtn.text = if (viewOnly) "仅看" else "触控"
         viewOnlyBtn.setTextColor(if (viewOnly) amberColor else accentColor)
-        scaleModeBtn.text = if (fitScreen) "适应" else "1:1"
+        scaleModeBtn.text = if (fitScreen) "适应" else "放大"
         scaleModeBtn.setTextColor(if (fitScreen) textSecondary else accentColor)
         keyboardBtn.setTextColor(if (showKeyboardBar) accentColor else textSecondary)
     }
@@ -686,10 +692,44 @@ class RemoteDesktopActivity : Activity() {
         }
     }
 
+    private fun enqueueRxChunk(bytes: ByteArray) {
+        if (destroyed || bytes.isEmpty()) return
+        pendingRxChunks.add(bytes)
+        if (rxDrainScheduled.compareAndSet(false, true)) {
+            mainHandler.post { drainRxChunks() }
+        }
+    }
+
+    private fun drainRxChunks() {
+        rxDrainScheduled.set(false)
+        if (destroyed || !::webView.isInitialized) {
+            pendingRxChunks.clear()
+            return
+        }
+        val first = pendingRxChunks.poll() ?: return
+        val combined: ByteArray = if (pendingRxChunks.isEmpty()) {
+            first
+        } else {
+            val out = ByteArrayOutputStream(maxOf(first.size * 2, 32 * 1024))
+            out.write(first)
+            while (out.size() < 192 * 1024) {
+                val next = pendingRxChunks.poll() ?: break
+                out.write(next)
+            }
+            out.toByteArray()
+        }
+        val b64 = Base64.encodeToString(combined, Base64.NO_WRAP)
+        webView.evaluateJavascript("window.__vnc && window.__vnc.onData('$b64')", null)
+        if (!pendingRxChunks.isEmpty() && rxDrainScheduled.compareAndSet(false, true)) {
+            mainHandler.post { drainRxChunks() }
+        }
+    }
+
     private fun startTunnel() {
         if (destroyed || !pageReady) return
         tunnel?.close()
         tunnel = null
+        pendingRxChunks.clear()
         savedAttempted = false
         authError = null
         status = "connecting"
@@ -709,8 +749,7 @@ class RemoteDesktopActivity : Activity() {
                 evalJs("window.__vnc && window.__vnc.onOpen()")
             },
             onData = { bytes ->
-                val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-                evalJs("window.__vnc && window.__vnc.onData('$b64')")
+                enqueueRxChunk(bytes)
             },
             onError = { err ->
                 mainHandler.post {

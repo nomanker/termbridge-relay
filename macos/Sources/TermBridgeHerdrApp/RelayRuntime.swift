@@ -561,6 +561,12 @@ final class RelayRuntime: ObservableObject {
         env["TB_HOST_NAME"] = config.hostName
         env["TB_HERDR_SOCKET"] = localHerdrSocketPath
         env["TB_EXIT_ON_STDIN_EOF"] = "1"
+        if let execDir = Bundle.main.executableURL?.deletingLastPathComponent() {
+            let encoder = execDir.appendingPathComponent("VncJpegEncoder").path
+            if FileManager.default.isExecutableFile(atPath: encoder) {
+                env["TB_VNC_JPEG_ENCODER"] = encoder
+            }
+        }
         proc.environment = env
 
         let inPipe = Pipe()

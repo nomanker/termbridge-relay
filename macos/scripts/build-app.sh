@@ -28,7 +28,9 @@ echo "==> 2/4 Building SwiftUI menu bar app (release)..."
   swift build -c release
 )
 
-SWIFT_BIN="$(cd "$MACOS_DIR" && swift build -c release --show-bin-path)/TermBridgeHerdrApp"
+BIN_DIR="$(cd "$MACOS_DIR" && swift build -c release --show-bin-path)"
+SWIFT_BIN="$BIN_DIR/TermBridgeHerdrApp"
+JPEG_BIN="$BIN_DIR/VncJpegEncoder"
 
 echo "==> 3/4 Assembling $APP_BUNDLE..."
 rm -rf "$APP_BUNDLE"
@@ -36,6 +38,9 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources/relay"
 
 cp "$SWIFT_BIN" "$APP_BUNDLE/Contents/MacOS/TermBridgeHerdrApp"
 chmod +x "$APP_BUNDLE/Contents/MacOS/TermBridgeHerdrApp"
+
+cp "$JPEG_BIN" "$APP_BUNDLE/Contents/MacOS/VncJpegEncoder"
+chmod +x "$APP_BUNDLE/Contents/MacOS/VncJpegEncoder"
 
 cp -R "$REPO_ROOT/_build/prod/rel/termbridge_relay/." "$APP_BUNDLE/Contents/Resources/relay/"
 
