@@ -19,7 +19,7 @@ defmodule TermbridgeRelay.AgentChat.Stream do
   @max_req_bytes 16 * 1024
   @unix_timeout_ms 6_000
   @chunk_size 64 * 1024
-  @default_limit 60
+  @default_limit 24
   @max_limit 200
   # Read at most the tail 2 MiB of huge multi-hour transcripts to keep poll latency < 10ms.
   @max_tail_bytes 2 * 1024 * 1024
@@ -88,10 +88,11 @@ defmodule TermbridgeRelay.AgentChat.Stream do
     case Jason.decode(raw_json) do
       {:ok, %{"pane_id" => pane_id} = req} when is_binary(pane_id) and pane_id != "" ->
         limit = clamp_limit(req["limit"])
+        include_tool_details? = req["include_tool_details"] == true
         if_none_match = req["if_none_match"]
         want_gzip? = req["gzip"] != false
 
-        payload_map = build_chat_payload(state.herdr_socket, pane_id, limit)
+        payload_map = build_chat_payload(state.herdr_socket, pane_id, limit, include_tool_details?)
         encoded = Jason.encode!(payload_map)
         etag = compute_etag(encoded)
 
@@ -128,7 +129,7 @@ defmodule TermbridgeRelay.AgentChat.Stream do
   end
 
   @doc false
-  def build_chat_payload(herdr_socket, pane_id, limit) do
+  def build_chat_payload(herdr_socket, pane_id, limit, include_tool_details? \\ false) do
     pane_ctx = fetch_pane_context(herdr_socket, pane_id)
     agent_name = pane_ctx[:agent]
     agent_status = pane_ctx[:agent_status] || "unknown"
@@ -181,7 +182,11 @@ defmodule TermbridgeRelay.AgentChat.Stream do
                 case adapter.decode(lines, session_id) do
                   {:ok, all_msgs} ->
                     total = length(all_msgs)
-                    trimmed = Enum.take(all_msgs, -limit)
+
+                    trimmed =
+                      all_msgs
+                      |> Enum.take(-limit)
+                      |> maybe_strip_tool_details(include_tool_details?)
 
                     %{
                       "ok" => true,
@@ -384,6 +389,23 @@ defmodule TermbridgeRelay.AgentChat.Stream do
 
   defp clamp_limit(n) when is_integer(n), do: n |> max(10) |> min(@max_limit)
   defp clamp_limit(_), do: @default_limit
+
+  defp maybe_strip_tool_details(msgs, true), do: msgs
+
+  defp maybe_strip_tool_details(msgs, false) do
+    Enum.map(msgs, fn msg ->
+      blocks =
+        Enum.map(msg.blocks, fn
+          %{type: "tool_call"} = b ->
+            b |> Map.delete(:args) |> Map.delete(:output)
+
+          other ->
+            other
+        end)
+
+      %{msg | blocks: blocks}
+    end)
+  end
 
   defp compute_etag(raw) do
     :crypto.hash(:sha256, raw)

@@ -104,7 +104,7 @@ data class PaneViewerState(
     val chatMode: Boolean = false,
     val chatSnapshot: AgentChatSnapshot? = null,
     val chatLoading: Boolean = false,
-    val chatLimit: Int = 60,
+    val chatLimit: Int = 24,
     val pendingChatMessage: String? = null,
 )
 
@@ -714,6 +714,7 @@ class AppController(
     fun loadMoreChatMessages() {
         val viewer = _uiState.value.paneViewer ?: return
         val nextLimit = when {
+            viewer.chatLimit < 60 -> 60
             viewer.chatLimit < 120 -> 120
             viewer.chatLimit < 200 -> 200
             else -> 200
@@ -1125,7 +1126,7 @@ class AppController(
                 lastChatEtag = null
                 delay(200)
                 if (_uiState.value.paneViewer?.chatMode == true) {
-                    val limit = _uiState.value.paneViewer?.chatLimit ?: 60
+                    val limit = _uiState.value.paneViewer?.chatLimit ?: 24
                     fetchAgentChatOnce(viewer.host.hostId, viewer.pane.paneId, limit)
                 } else {
                     fetchPaneOnce(viewer.host.hostId, viewer.pane.paneId, viewer.mode, viewer.historyLines)
@@ -1253,11 +1254,12 @@ class AppController(
                 } else {
                     paneIdleStreak = minOf(paneIdleStreak + 1, 100)
                 }
+                val isChat = viewer?.chatMode == true
                 val intervalMs = when {
-                    paneIdleStreak == 0 -> 650L
-                    paneIdleStreak < 5 -> 1_100L
-                    paneIdleStreak < 12 -> 2_000L
-                    else -> 3_000L
+                    paneIdleStreak == 0 -> if (isChat) 850L else 650L
+                    paneIdleStreak < 5 -> if (isChat) 1_400L else 1_100L
+                    paneIdleStreak < 12 -> 2_200L
+                    else -> 3_200L
                 }
                 delay(intervalMs)
             }
@@ -1329,7 +1331,7 @@ class AppController(
             }
             val snap = smart.snapshot ?: return false
             val chatTextForPaths = buildString {
-                for (msg in snap.messages) {
+                for (msg in snap.messages.takeLast(10)) {
                     for (b in msg.blocks) {
                         if (b is dev.termbridge.herdr.herdr.AgentChatBlock.Text) {
                             append(b.text)
