@@ -1,6 +1,9 @@
 package dev.termbridge.herdr
 
+import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -25,6 +28,8 @@ import dev.termbridge.herdr.ui.WorkspacesScreen
 
 class MainActivity : ComponentActivity() {
     private lateinit var controller: AppController
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var activeNetworkId: Long = -1L
 
     private val qrLauncher = registerForActivityResult(ScanContract()) { result ->
         val raw = result.contents ?: return@registerForActivityResult
@@ -41,7 +46,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        controller = AppController(PairingStore(this))
+        controller = AppController(this, PairingStore(this))
+        registerNetworkWatcher()
 
         handleIncomingIntent(intent)
 
@@ -72,11 +78,14 @@ class MainActivity : ComponentActivity() {
                         initialConfig = uiState.config,
                         canNavigateBack = uiState.config.isValid,
                         updateState = uiState.updateState,
+                        remoteDiagEnabled = uiState.remoteDiagEnabled,
+                        diagHostId = uiState.diagHostId,
                         onBack = { controller.closePairingScreenIfConfigured() },
                         onScanQr = { launchQrScanner() },
                         onConnect = { controller.applyConfig(it) },
                         onDisconnect = { controller.disconnectAndReset() },
                         onCheckUpdate = { controller.checkForUpdates(silent = false) },
+                        onToggleRemoteDiag = { controller.setRemoteDiagEnabled(it) },
                         onInstallUpdate = {
                             controller.downloadAndInstallUpdate(this) {
                                 Toast.makeText(
@@ -145,9 +154,54 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
     }
 
+    override fun onStart() {
+        super.onStart()
+        controller.onForegroundChanged(true)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        controller.onForegroundChanged(false)
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        unregisterNetworkWatcher()
         controller.destroy()
+    }
+
+    private fun registerNetworkWatcher() {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val handle = network.networkHandle
+                if (activeNetworkId == -1L) {
+                    activeNetworkId = handle
+                    return
+                }
+                if (handle != activeNetworkId) {
+                    activeNetworkId = handle
+                    runOnUiThread { controller.onNetworkChanged("network switched") }
+                }
+            }
+
+            override fun onLost(network: Network) {
+                if (network.networkHandle == activeNetworkId) {
+                    activeNetworkId = -2L
+                }
+            }
+        }
+        runCatching {
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        }
+    }
+
+    private fun unregisterNetworkWatcher() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        runCatching { cm.unregisterNetworkCallback(cb) }
     }
 
     private fun handleIncomingIntent(intent: Intent?) {

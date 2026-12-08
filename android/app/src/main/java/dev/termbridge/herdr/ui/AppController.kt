@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.text.AnnotatedString
 import dev.termbridge.herdr.data.AndroidUpdateState
+import dev.termbridge.herdr.data.AppDiagnostics
 import dev.termbridge.herdr.data.AppUpdater
 import dev.termbridge.herdr.data.EncodedImage
 import dev.termbridge.herdr.data.FileDownloader
@@ -22,6 +23,7 @@ import dev.termbridge.herdr.herdr.MobilePaneDocument
 import dev.termbridge.herdr.herdr.MobilePaneFormatter
 import dev.termbridge.herdr.network.ConnectionState
 import dev.termbridge.herdr.network.HerdrTunnelClient
+import dev.termbridge.herdr.network.PhoneDiagHostClient
 import dev.termbridge.herdr.network.RelayDiscoveryClient
 import dev.termbridge.herdr.network.RelayDiscoveryState
 import dev.termbridge.herdr.network.RemoteHost
@@ -105,6 +107,8 @@ data class AppUiState(
     val paneViewer: PaneViewerState? = null,
     val queuedSharedImages: List<EncodedImage> = emptyList(),
     val updateState: AndroidUpdateState = AndroidUpdateState.Idle,
+    val remoteDiagEnabled: Boolean = true,
+    val diagHostId: String = "",
 ) {
     val herdrHosts: List<RemoteHost>
         get() = discovery.hosts.filter { it.isHerdrTunnel }
@@ -114,26 +118,47 @@ data class AppUiState(
 }
 
 class AppController(
+    private val context: Context,
     private val store: PairingStore,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val discoveryClient = RelayDiscoveryClient()
+    private val diagHostClient = PhoneDiagHostClient()
     private val rpcLock = Mutex()
 
     private val _uiState = MutableStateFlow(AppUiState())
     val uiState: StateFlow<AppUiState> = _uiState.asStateFlow()
 
+    @Volatile private var inForeground: Boolean = true
     private var activeRpc: HerdrRpcClient? = null
     private var snapshotPollJob: Job? = null
     private var panePollJob: Job? = null
 
     init {
+        AppDiagnostics.init(context) {
+            val s = _uiState.value
+            org.json.JSONObject()
+                .put("screen", s.screen.name)
+                .put("inForeground", inForeground)
+                .put("connectionState", s.discovery.connectionState.name)
+                .put("relayName", s.discovery.relayName)
+                .put("onlineHosts", s.discovery.hosts.size)
+                .put("selectedHostId", s.selectedHostId ?: "")
+                .put("activePaneId", s.paneViewer?.pane?.paneId ?: "")
+                .put("diagHostId", diagHostClient.hostId)
+                .put("lastDiscoveryError", s.discovery.error ?: "")
+                .put("lastPaneError", s.paneViewer?.error ?: "")
+        }
+
         val saved = store.load()
+        val diagEnabled = AppDiagnostics.isRemoteDiagEnabled(context)
         _uiState.update {
             it.copy(
                 config = saved,
                 screen = if (saved.isValid) Screen.WORKSPACES else Screen.PAIRING,
                 selectedHostId = saved.preferredHostId.ifBlank { null },
+                remoteDiagEnabled = diagEnabled,
+                diagHostId = diagHostClient.hostId,
             )
         }
 
@@ -145,9 +170,58 @@ class AppController(
 
         if (saved.isValid) {
             discoveryClient.connect(saved)
+            diagHostClient.configure(saved, diagEnabled)
             startSnapshotPolling()
         }
         checkForUpdates(silent = true)
+    }
+
+    fun setRemoteDiagEnabled(enabled: Boolean) {
+        AppDiagnostics.setRemoteDiagEnabled(context, enabled)
+        _uiState.update { it.copy(remoteDiagEnabled = enabled) }
+        diagHostClient.configure(_uiState.value.config, enabled)
+    }
+
+    fun onForegroundChanged(foreground: Boolean) {
+        inForeground = foreground
+        AppDiagnostics.info("LIFE", if (foreground) "app foreground" else "app background")
+        if (!foreground) {
+            stopPanePolling()
+            stopSnapshotPolling()
+            return
+        }
+
+        val state = _uiState.value
+        if (!state.config.isValid) return
+        discoveryClient.reconnectNowIfNeeded("foreground")
+        diagHostClient.ensureConnectedNow()
+        startSnapshotPolling()
+
+        val viewer = state.paneViewer
+        if (state.screen == Screen.PANE && viewer != null) {
+            if (activeRpc?.isClosed == true) {
+                closeActiveRpc()
+            }
+            if (viewer.mode == PaneReadMode.LIVE) {
+                startPanePolling(viewer.host.hostId, viewer.pane.paneId)
+            }
+        } else if (state.selectedHostId != null) {
+            refreshSnapshotNow()
+        }
+    }
+
+    fun onNetworkChanged(event: String) {
+        AppDiagnostics.info("NET", event)
+        if (!inForeground || !_uiState.value.config.isValid) return
+        discoveryClient.reconnectNowIfNeeded(event, force = true)
+        diagHostClient.ensureConnectedNow()
+        closeActiveRpc()
+        val state = _uiState.value
+        if (state.screen == Screen.PANE && state.paneViewer != null) {
+            refreshPaneNow()
+        } else if (state.selectedHostId != null) {
+            refreshSnapshotNow()
+        }
     }
 
     fun checkForUpdates(silent: Boolean = false) {
@@ -233,6 +307,7 @@ class AppController(
             )
         }
         discoveryClient.connect(cleaned)
+        diagHostClient.configure(cleaned, _uiState.value.remoteDiagEnabled)
         startSnapshotPolling()
     }
 
@@ -252,8 +327,13 @@ class AppController(
         stopSnapshotPolling()
         stopPanePolling()
         closeActiveRpc()
+        diagHostClient.stop()
         discoveryClient.disconnect()
-        _uiState.value = AppUiState(screen = Screen.PAIRING)
+        _uiState.value = AppUiState(
+            screen = Screen.PAIRING,
+            remoteDiagEnabled = _uiState.value.remoteDiagEnabled,
+            diagHostId = diagHostClient.hostId,
+        )
     }
 
     fun selectHost(host: RemoteHost) {
@@ -667,6 +747,7 @@ class AppController(
         stopSnapshotPolling()
         stopPanePolling()
         closeActiveRpc()
+        diagHostClient.close()
         discoveryClient.close()
         scope.cancel()
     }

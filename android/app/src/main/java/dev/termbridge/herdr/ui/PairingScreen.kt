@@ -1,7 +1,9 @@
 package dev.termbridge.herdr.ui
 
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -10,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -20,6 +23,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -28,6 +32,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -46,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.termbridge.herdr.BuildConfig
 import dev.termbridge.herdr.data.AndroidUpdateState
+import dev.termbridge.herdr.data.AppDiagnostics
 import dev.termbridge.herdr.data.PairingConfig
 
 @Composable
@@ -53,11 +59,14 @@ fun PairingScreen(
     initialConfig: PairingConfig,
     canNavigateBack: Boolean,
     updateState: AndroidUpdateState,
+    remoteDiagEnabled: Boolean,
+    diagHostId: String,
     onBack: () -> Unit,
     onScanQr: () -> Unit,
     onConnect: (PairingConfig) -> Unit,
     onDisconnect: () -> Unit,
     onCheckUpdate: () -> Unit,
+    onToggleRemoteDiag: (Boolean) -> Unit,
     onInstallUpdate: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -66,6 +75,7 @@ fun PairingScreen(
     var tlsPin by remember(initialConfig) { mutableStateOf(initialConfig.tlsPin) }
     var preferredHost by remember(initialConfig) { mutableStateOf(initialConfig.preferredHostId) }
     var showSecret by remember { mutableStateOf(false) }
+    var showDiagDialog by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
 
     fun importPairingLink(raw: String) {
@@ -348,6 +358,93 @@ fun PairingScreen(
             }
         }
 
+        Card(
+            colors = CardDefaults.cardColors(containerColor = HerdrColors.Surface),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "远程诊断日志（只读脱敏）",
+                            color = HerdrColors.TextPrimary,
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = if (remoteDiagEnabled) {
+                                "允许同房间 Mac 通过 tb-diag 拉取日志 ($diagHostId)"
+                            } else {
+                                "已关闭远程拉取，仅保留本机日志查看"
+                            },
+                            color = HerdrColors.TextSecondary,
+                            fontSize = 12.sp,
+                        )
+                    }
+                    Switch(
+                        checked = remoteDiagEnabled,
+                        onCheckedChange = onToggleRemoteDiag,
+                    )
+                }
+                OutlinedButton(
+                    onClick = { showDiagDialog = true },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("查看 / 复制手机运行日志")
+                }
+            }
+        }
+
         Spacer(modifier = Modifier.height(16.dp))
+    }
+
+    if (showDiagDialog) {
+        val logText = remember(showDiagDialog) { AppDiagnostics.formatPlainText(150) }
+        AlertDialog(
+            onDismissRequest = { showDiagDialog = false },
+            containerColor = HerdrColors.Surface,
+            title = {
+                Text("诊断日志（已脱敏）", color = HerdrColors.TextPrimary, fontSize = 16.sp)
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    Text(
+                        text = logText,
+                        color = HerdrColors.TextSecondary,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.5.sp,
+                        lineHeight = 14.5.sp,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("TermBridge Herdr Diagnostics", logText))
+                        Toast.makeText(context, "已复制诊断日志", Toast.LENGTH_SHORT).show()
+                    },
+                ) {
+                    Text("复制全部")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDiagDialog = false }) {
+                    Text("关闭")
+                }
+            },
+        )
     }
 }

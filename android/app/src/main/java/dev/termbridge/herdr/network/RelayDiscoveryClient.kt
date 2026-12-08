@@ -1,5 +1,6 @@
 package dev.termbridge.herdr.network
 
+import dev.termbridge.herdr.data.AppDiagnostics
 import dev.termbridge.herdr.data.PairingConfig
 import dev.termbridge.herdr.protocol.Auth
 import dev.termbridge.herdr.protocol.Frame
@@ -29,6 +30,9 @@ data class RemoteHost(
 ) {
     val isHerdrTunnel: Boolean
         get() = hostId.startsWith("herdr-")
+
+    val isDiagNode: Boolean
+        get() = hostId.startsWith("diag-")
 }
 
 enum class ConnectionState {
@@ -60,6 +64,7 @@ class RelayDiscoveryClient(
     @Volatile private var httpClient: OkHttpClient? = null
     @Volatile private var webSocket: WebSocket? = null
     @Volatile private var generation: Long = 0
+    @Volatile private var hasEverConnected: Boolean = false
     private var reconnectJob: Job? = null
     private val instanceId: String = UUID.randomUUID().toString()
 
@@ -70,8 +75,10 @@ class RelayDiscoveryClient(
         }
         val gen = ++generation
         activeConfig = config
+        hasEverConnected = false
         reconnectJob?.cancel()
         closeSocket()
+        AppDiagnostics.info("DISCOVERY", "connecting to ${config.relayUrl}")
         _state.update {
             it.copy(
                 connectionState = ConnectionState.CONNECTING,
@@ -79,6 +86,26 @@ class RelayDiscoveryClient(
             )
         }
         openSocket(config, gen, attempt = 0)
+    }
+
+    /**
+     * Immediately drops any backoff wait and re-establishes the discovery socket
+     * if disconnected/reconnecting (or force-probes on network handoff).
+     */
+    fun reconnectNowIfNeeded(reason: String, force: Boolean = false) {
+        val cfg = activeConfig ?: return
+        if (!cfg.isValid) return
+        val currentState = _state.value.connectionState
+        if (!force && currentState == ConnectionState.CONNECTED && webSocket != null) return
+        AppDiagnostics.info("DISCOVERY", "immediate reconnect ($reason, prev=$currentState, force=$force)")
+        val gen = ++generation
+        hasEverConnected = false
+        reconnectJob?.cancel()
+        closeSocket()
+        _state.update {
+            it.copy(connectionState = ConnectionState.CONNECTING, error = null)
+        }
+        openSocket(cfg, gen, attempt = 0)
     }
 
     fun disconnect() {
@@ -176,10 +203,14 @@ class RelayDiscoveryClient(
                     val id = map["hostId"] as? String ?: return@mapNotNull null
                     val name = (map["name"] as? String)?.takeIf { it.isNotBlank() } ?: id
                     RemoteHost(hostId = id, name = name)
-                }.sortedWith(
+                }.filterNot { it.isDiagNode }.sortedWith(
                     compareByDescending<RemoteHost> { it.isHerdrTunnel }
                         .thenBy { it.name.lowercase() }
                 )
+                if (!hasEverConnected) {
+                    hasEverConnected = true
+                    AppDiagnostics.info("DISCOVERY", "connected; ${parsed.size} host(s) online")
+                }
                 _state.update {
                     it.copy(
                         connectionState = ConnectionState.CONNECTED,
@@ -214,6 +245,9 @@ class RelayDiscoveryClient(
         code: Int,
         reason: String,
     ) {
+        val nextAttempt = if (hasEverConnected) 0 else attempt + 1
+        hasEverConnected = false
+        AppDiagnostics.warn("DISCOVERY", "disconnected code=$code reason=$reason nextAttempt=$nextAttempt")
         if (code == 4007) {
             _state.update {
                 it.copy(connectionState = ConnectionState.DISCONNECTED, error = "连接已被新实例接管")
@@ -236,11 +270,11 @@ class RelayDiscoveryClient(
 
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
-            val backoffMs = minOf(10_000L, 1_500L * (attempt + 1))
+            val backoffMs = minOf(8_000L, 1_000L * (nextAttempt + 1))
             delay(backoffMs)
             if (gen == generation && activeConfig == config) {
                 closeSocket()
-                openSocket(config, gen, attempt + 1)
+                openSocket(config, gen, nextAttempt)
             }
         }
     }

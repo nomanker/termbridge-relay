@@ -228,7 +228,7 @@ struct MenuBarView: View {
                                 Button {
                                     runtime.uploadClipboardImageToRemote(targetHost: host)
                                 } label: {
-                                    Image(systemName: "photo.badge.arrow.up")
+                                    Image(systemName: "photo")
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)

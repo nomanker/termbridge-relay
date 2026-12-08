@@ -1,5 +1,6 @@
 package dev.termbridge.herdr.network
 
+import dev.termbridge.herdr.data.AppDiagnostics
 import dev.termbridge.herdr.data.PairingConfig
 import dev.termbridge.herdr.protocol.Auth
 import dev.termbridge.herdr.protocol.Frame
@@ -172,11 +173,13 @@ class HerdrTunnelClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                AppDiagnostics.warn("TUNNEL", "closed host=$hostId code=$code reason=$reason")
                 val msg = if (reason.isNotBlank()) "隧道已关闭 ($code: $reason)" else "隧道已关闭 ($code)"
                 failAll(IllegalStateException(msg))
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                AppDiagnostics.error("TUNNEL", "failure host=$hostId http=${response?.code}", t)
                 val msg = response?.let { "HTTP ${it.code}: ${t.message}" } ?: (t.message ?: "隧道连接失败")
                 failAll(IllegalStateException(msg, t))
             }
@@ -440,6 +443,7 @@ class HerdrTunnelClient(
 
             "host_list_result" -> {
                 if (!readyDeferred.isCompleted) {
+                    AppDiagnostics.info("TUNNEL", "ready host=$hostId")
                     readyDeferred.complete(Unit)
                 }
             }

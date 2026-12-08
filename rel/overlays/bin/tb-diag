@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Queries an online mobile diagnostic node (`diag-*`) over the Relay and prints
+# sanitized app status and recent logs. Automatically reads the local macOS
+# TermBridge Herdr.app pairing config if --relay/--secret are not provided.
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --relay)  export RELAY_URL="$2"; shift 2 ;;
+    --secret) export TB_SECRET="$2"; shift 2 ;;
+    --pin)    export TB_TLS_PIN="$2"; shift 2 ;;
+    --host)   export TB_DIAG_HOST="$2"; shift 2 ;;
+    --json)   export TB_DIAG_JSON=1; shift ;;
+    *) shift ;;
+  esac
+done
+
+export LANG="${LANG:-en_US.UTF-8}"
+export LC_ALL="${LC_ALL:-en_US.UTF-8}"
+export RELEASE_DISTRIBUTION=none
+export RELEASE_TMP="${RELEASE_TMP:-${TMPDIR:-/tmp}/tb-diag-erl-$$}"
+mkdir -p "$RELEASE_TMP"
+exec "$DIR/termbridge_relay" eval "TermbridgeRelay.Herdr.DiagClient.cli()"
