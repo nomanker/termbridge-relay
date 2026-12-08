@@ -292,6 +292,23 @@ defmodule TermbridgeRelay.Herdr.DiagClient do
   end
 
   defp read_defaults_json(key) do
+    read_via_plutil(key) || read_via_defaults_cmd(key) || :error
+  end
+
+  defp read_via_plutil(key) do
+    plist = Path.expand("~/Library/Preferences/dev.termbridge.herdr-menu.plist")
+
+    with true <- File.exists?(plist),
+         {b64, 0} <- System.cmd("plutil", ["-extract", key, "raw", plist], stderr_to_stdout: true),
+         {:ok, json_bin} <- Base.decode64(String.trim(b64)),
+         {:ok, map} <- Jason.decode(json_bin) do
+      {:ok, map}
+    else
+      _ -> nil
+    end
+  end
+
+  defp read_via_defaults_cmd(key) do
     with {raw_out, 0} <-
            System.cmd("defaults", ["read", "dev.termbridge.herdr-menu", key],
              stderr_to_stdout: true
@@ -301,7 +318,7 @@ defmodule TermbridgeRelay.Herdr.DiagClient do
          {:ok, map} <- Jason.decode(json_bin) do
       {:ok, map}
     else
-      _ -> :error
+      _ -> nil
     end
   end
 

@@ -38,6 +38,7 @@ enum TunnelError: Error, LocalizedError {
 actor HerdrTunnelClient {
     let hostId: String
     private let config: PairingConfig
+    private let enablePing: Bool
     private let instanceId = UUID().uuidString
 
     private var session: URLSession?
@@ -88,9 +89,10 @@ actor HerdrTunnelClient {
     private var pendingDownloads: [UInt32: PendingDownload] = [:]
     private var inputTail: Task<Void, Never>?
 
-    init(config: PairingConfig, hostId: String) {
+    init(config: PairingConfig, hostId: String, enablePing: Bool = true) {
         self.config = config
         self.hostId = hostId
+        self.enablePing = enablePing
         Task { await self.startSocket() }
     }
 
@@ -460,11 +462,13 @@ actor HerdrTunnelClient {
             wsTask = ws
             ws.resume()
 
-            pingTask = Task {
-                while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 20_000_000_000)
-                    if Task.isCancelled { break }
-                    ws.sendPing { _ in }
+            if enablePing {
+                pingTask = Task {
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 20_000_000_000)
+                        if Task.isCancelled { break }
+                        ws.sendPing { _ in }
+                    }
                 }
             }
 

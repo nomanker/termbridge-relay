@@ -51,6 +51,7 @@ class HerdrTunnelClient(
     private val config: PairingConfig,
     val hostId: String,
     private val deviceName: String = "Android Herdr",
+    private val enablePing: Boolean = true,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var httpClient: OkHttpClient? = null
@@ -191,7 +192,11 @@ class HerdrTunnelClient(
             if (closed) return@launch
 
             val client = try {
-                TlsPinning.buildClient(resolvedUrl, config.tlsPin)
+                TlsPinning.buildClient(
+                    resolvedUrl,
+                    config.tlsPin,
+                    pingIntervalSeconds = if (enablePing) 20L else 0L,
+                )
             } catch (e: Exception) {
                 failAll(IllegalStateException(e.message ?: "TLS 配置错误", e))
                 return@launch

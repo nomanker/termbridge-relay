@@ -109,7 +109,16 @@ defmodule TermbridgeRelay.Web.Socket do
   end
 
   def handle_info(:heartbeat_tick, %{alive: false} = state) do
-    {:stop, :normal, {1001, "heartbeat timeout"}, state}
+    # If outbound frames are still draining (e.g. large file download over slow link),
+    # the server's ping is queued behind them in TCP; keep alive until drained.
+    case Process.info(self(), :message_queue_len) do
+      {:message_queue_len, len} when len > 0 ->
+        ref = Process.send_after(self(), :heartbeat_tick, state.heartbeat_ms)
+        {:ok, %{state | heartbeat_ref: ref}}
+
+      _ ->
+        {:stop, :normal, {1001, "heartbeat timeout"}, state}
+    end
   end
 
   def handle_info(:heartbeat_tick, state) do

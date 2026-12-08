@@ -24,7 +24,7 @@ public enum GzipDecoder {
         let chunkSize = 32 * 1024
         var buffer = [UInt8](repeating: 0, count: chunkSize)
 
-        try data.withUnsafeBytes { rawBuf in
+        data.withUnsafeBytes { rawBuf in
             guard let basePtr = rawBuf.bindMemory(to: Bytef.self).baseAddress else { return }
             stream.next_in = UnsafeMutablePointer(mutating: basePtr)
             stream.avail_in = uInt(data.count)

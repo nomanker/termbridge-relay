@@ -775,9 +775,9 @@ class AppController(
             var lastErr: Exception? = null
             val tmpFile = java.io.File(context.cacheDir, "dl-${UUID.randomUUID().toString().take(8)}.tmp")
             for (attempt in 0..1) {
-                // Dedicated tunnel prevents 550ms live pane polling from head-of-line blocking
-                // or timing out and closing the shared RPC socket mid-download.
-                val dlTunnel = HerdrTunnelClient(config = activeCfg, hostId = hostId)
+                // Dedicated tunnel with ping disabled prevents both live pane polling and
+                // OkHttp's 20s ping-pong watchdog from killing slow large-file downloads at 40s.
+                val dlTunnel = HerdrTunnelClient(config = activeCfg, hostId = hostId, enablePing = false)
                 try {
                     val meta = dlTunnel.downloadFile(cleaned, tmpFile, timeoutMs = 180_000L) { received, total ->
                         val p = if (total > 0) (received.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null

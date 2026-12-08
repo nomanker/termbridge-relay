@@ -15,12 +15,18 @@ import javax.net.ssl.X509TrustManager
 object TlsPinning {
     private val SHA256_HEX = Regex("^[a-fA-F0-9]{64}$")
 
-    fun buildClient(relayUrl: String, tlsPin: String): OkHttpClient {
+    fun buildClient(
+        relayUrl: String,
+        tlsPin: String,
+        pingIntervalSeconds: Long = 20L,
+    ): OkHttpClient {
         val builder = OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS) // WebSocket stays open indefinitely
             .writeTimeout(15, TimeUnit.SECONDS)
-            .pingInterval(20, TimeUnit.SECONDS)
+        if (pingIntervalSeconds > 0L) {
+            builder.pingInterval(pingIntervalSeconds, TimeUnit.SECONDS)
+        }
 
         val normalizedPin = tlsPin.trim().lowercase()
         val isWss = runCatching { URI(relayUrl.trim()).scheme?.equals("wss", ignoreCase = true) == true }

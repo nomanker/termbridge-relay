@@ -98,7 +98,7 @@ final class AppController: ObservableObject {
     }
 
     static var appVersion: String {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.10.4"
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.10.5"
     }
 
     init() {
@@ -656,7 +656,7 @@ final class AppController: ObservableObject {
 
             var lastErr: Error?
             for attempt in 0...1 {
-                let dlTunnel = HerdrTunnelClient(config: activeCfg, hostId: hostId)
+                let dlTunnel = HerdrTunnelClient(config: activeCfg, hostId: hostId, enablePing: false)
                 do {
                     let meta = try await dlTunnel.downloadFile(remotePath: cleaned, destURL: tmpURL) { [weak self] rec, tot in
                         let prog = tot > 0 ? min(1.0, max(0.0, Double(rec) / Double(tot))) : nil
