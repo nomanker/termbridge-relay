@@ -668,7 +668,9 @@ private fun WorkspaceCard(
                 enableDismissFromStartToEnd = false,
                 enableDismissFromEndToStart = true,
                 backgroundContent = {
-                    SwipeDeleteBackground(label = "删除工作区")
+                    if (wsSwipeState.dismissDirection == SwipeToDismissBoxValue.EndToStart) {
+                        SwipeDeleteBackground(label = "删除工作区")
+                    }
                 },
             ) {
                 Row(
@@ -745,14 +747,19 @@ private fun WorkspaceCard(
                     enableDismissFromStartToEnd = false,
                     enableDismissFromEndToStart = true,
                     backgroundContent = {
-                        SwipeDeleteBackground(label = "关闭 Tab")
+                        if (paneSwipeState.dismissDirection == SwipeToDismissBoxValue.EndToStart) {
+                            SwipeDeleteBackground(label = "关闭 Tab")
+                        }
                     },
                 ) {
                     val isLastOpened = pane.paneId == lastOpenedPaneId
                     Box(
-                        modifier = Modifier.background(
-                            if (isLastOpened) HerdrColors.Accent.copy(alpha = 0.08f) else HerdrColors.Surface
-                        )
+                        modifier = Modifier
+                            .background(HerdrColors.Surface)
+                            .then(
+                                if (isLastOpened) Modifier.background(HerdrColors.Accent.copy(alpha = 0.10f))
+                                else Modifier
+                            )
                     ) {
                         PaneRow(
                             pane = pane,
