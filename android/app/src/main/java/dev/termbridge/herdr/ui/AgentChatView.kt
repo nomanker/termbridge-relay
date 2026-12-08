@@ -356,30 +356,147 @@ private fun ChatMessageBubble(
         }
 
         else -> {
-            Surface(
-                color = HerdrColors.Surface,
-                shape = RoundedCornerShape(14.dp, 14.dp, 14.dp, 4.dp),
-                border = BorderStroke(1.dp, HerdrColors.Border),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
+            val grouped = remember(message.blocks) { groupAssistantBlocks(message.blocks) }
+            val toolsOnly = grouped.all { it is AssistantDisplayGroup.Tools }
+            if (toolsOnly) {
                 Column(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    for (b in message.blocks) {
-                        when (b) {
-                            is AgentChatBlock.Text -> {
-                                MarkdownContent(
-                                    markdown = b.text,
-                                    fontSizeSp = fontSizeSp + 0.5f,
-                                    onClickUrl = onClickUrl,
-                                    onClickFile = onClickFile,
-                                )
-                            }
-                            is AgentChatBlock.ToolCall -> {
-                                ToolCallChip(tool = b)
+                    for (g in grouped) {
+                        if (g is AssistantDisplayGroup.Tools) {
+                            ToolCallGroupChip(groupKey = "${message.id}:${g.firstId}", tools = g.tools)
+                        }
+                    }
+                }
+            } else {
+                Surface(
+                    color = HerdrColors.Surface,
+                    shape = RoundedCornerShape(14.dp, 14.dp, 14.dp, 4.dp),
+                    border = BorderStroke(1.dp, HerdrColors.Border),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        for (g in grouped) {
+                            when (g) {
+                                is AssistantDisplayGroup.Text -> {
+                                    MarkdownContent(
+                                        markdown = g.text,
+                                        fontSizeSp = fontSizeSp + 0.5f,
+                                        onClickUrl = onClickUrl,
+                                        onClickFile = onClickFile,
+                                    )
+                                }
+                                is AssistantDisplayGroup.Tools -> {
+                                    ToolCallGroupChip(groupKey = "${message.id}:${g.firstId}", tools = g.tools)
+                                }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private sealed class AssistantDisplayGroup {
+    data class Text(val text: String) : AssistantDisplayGroup()
+    data class Tools(val firstId: String, val tools: List<AgentChatBlock.ToolCall>) : AssistantDisplayGroup()
+}
+
+private fun groupAssistantBlocks(blocks: List<AgentChatBlock>): List<AssistantDisplayGroup> {
+    val out = mutableListOf<AssistantDisplayGroup>()
+    val pendingTools = mutableListOf<AgentChatBlock.ToolCall>()
+
+    fun flushTools() {
+        if (pendingTools.isNotEmpty()) {
+            out.add(AssistantDisplayGroup.Tools(pendingTools.first().id, pendingTools.toList()))
+            pendingTools.clear()
+        }
+    }
+
+    for (b in blocks) {
+        when (b) {
+            is AgentChatBlock.ToolCall -> pendingTools.add(b)
+            is AgentChatBlock.Text -> {
+                flushTools()
+                out.add(AssistantDisplayGroup.Text(b.text))
+            }
+        }
+    }
+    flushTools()
+    return out
+}
+
+@Composable
+private fun ToolCallGroupChip(
+    groupKey: String,
+    tools: List<AgentChatBlock.ToolCall>,
+) {
+    if (tools.size == 1) {
+        ToolCallChip(tool = tools.first())
+        return
+    }
+    var expanded by remember(groupKey) { mutableStateOf(false) }
+    val doneCount = tools.count { it.done }
+    val allDone = doneCount == tools.size
+    val distinctNames = tools.map { it.name }.distinct().take(3).joinToString("、")
+    val headerLabel = if (allDone) {
+        "已执行 ${tools.size} 个工具（$distinctNames${if (tools.map { it.name }.distinct().size > 3) "…" else ""}）"
+    } else {
+        "执行工具中（$doneCount/${tools.size}）· $distinctNames"
+    }
+
+    Surface(
+        color = HerdrColors.SurfaceElevated.copy(alpha = 0.72f),
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, HerdrColors.Border),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp)),
+    ) {
+        Column {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                Icon(
+                    imageVector = if (allDone) Icons.Default.CheckCircle else Icons.Default.Schedule,
+                    contentDescription = null,
+                    tint = if (allDone) HerdrColors.Green else HerdrColors.Amber,
+                    modifier = Modifier.size(13.dp),
+                )
+                Text(
+                    text = headerLabel,
+                    color = HerdrColors.TextSecondary,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Icon(
+                    imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = null,
+                    tint = HerdrColors.TextSecondary,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
+
+            if (expanded) {
+                HorizontalDivider(color = HerdrColors.Border)
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(8.dp),
+                ) {
+                    for (t in tools) {
+                        ToolCallChip(tool = t)
                     }
                 }
             }
