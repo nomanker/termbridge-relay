@@ -192,10 +192,16 @@ class AppController(
                     }
                 }
                 scope.launch(Dispatchers.Main) {
-                    _uiState.update { it.copy(updateState = AndroidUpdateState.Available(info)) }
-                    val launched = AppUpdater.launchInstall(context, apkFile)
-                    if (!launched) {
-                        onNeedsPermission()
+                    try {
+                        _uiState.update { it.copy(updateState = AndroidUpdateState.Available(info)) }
+                        val launched = AppUpdater.launchInstall(context, apkFile)
+                        if (!launched) {
+                            onNeedsPermission()
+                        }
+                    } catch (e: Exception) {
+                        _uiState.update {
+                            it.copy(updateState = AndroidUpdateState.Error("拉起安装失败: ${e.message ?: "未知错误"}"))
+                        }
                     }
                 }
             } catch (e: Exception) {

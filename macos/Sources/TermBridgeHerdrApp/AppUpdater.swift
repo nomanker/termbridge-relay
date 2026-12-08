@@ -37,7 +37,7 @@ enum AppUpdater {
         var request = URLRequest(url: latestReleaseAPI)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("TermBridgeHerdr/\(currentVersion)", forHTTPHeaderField: "User-Agent")
-        request.timeoutInterval = 12
+        request.timeoutInterval = 15
 
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
@@ -78,25 +78,46 @@ enum AppUpdater {
         )
     }
 
-    /// Downloads the release zip, unpacks it, validates the app bundle, spawns a
-    /// detached swap script targeting the current `.app` location, and exits so
-    /// the new version launches automatically.
-    static func downloadAndInstall(_ info: ReleaseUpdateInfo) async throws {
-        let bundleURL = Bundle.main.bundleURL
-        guard bundleURL.pathExtension == "app" else {
-            throw NSError(domain: "AppUpdater", code: 3, userInfo: [
-                NSLocalizedDescriptionKey: "仅支持在 .app 安装包内自动覆盖更新"
-            ])
+    /// Resolves a writable destination for the updated `.app` bundle.
+    /// If the currently running bundle is inside macOS AppTranslocation or a
+    /// read-only mount (e.g. opened directly from Downloads/DMG), falls back
+    /// to `/Applications/TermBridge Herdr.app` or `~/Applications/TermBridge Herdr.app`.
+    static func resolveInstallDestination() -> URL {
+        let fm = FileManager.default
+        let currentBundle = Bundle.main.bundleURL
+        let path = currentBundle.path
+        let isTranslocatedOrReadOnly =
+            path.contains("/AppTranslocation/") ||
+            path.hasPrefix("/Volumes/") ||
+            !fm.isWritableFile(atPath: currentBundle.deletingLastPathComponent().path)
+
+        if currentBundle.pathExtension == "app" && !isTranslocatedOrReadOnly {
+            return currentBundle
         }
 
-        let workDir = FileManager.default.temporaryDirectory
+        let systemApps = URL(fileURLWithPath: "/Applications")
+        if fm.isWritableFile(atPath: systemApps.path) {
+            return systemApps.appendingPathComponent("TermBridge Herdr.app")
+        }
+
+        let userApps = fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
+        try? fm.createDirectory(at: userApps, withIntermediateDirectories: true)
+        return userApps.appendingPathComponent("TermBridge Herdr.app")
+    }
+
+    /// Downloads the release zip, unpacks and validates it, spawns a fully
+    /// detached updater script that swaps the bundle atomically (with rollback
+    /// on error) and relaunches with `open -n`, then allows the caller to exit.
+    static func downloadAndInstall(_ info: ReleaseUpdateInfo) async throws {
+        let targetAppURL = resolveInstallDestination()
+        let workDir = URL(fileURLWithPath: "/tmp")
             .appendingPathComponent("tb-macos-update-\(UUID().uuidString.prefix(8))")
         try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
 
         let zipURL = workDir.appendingPathComponent("update.zip")
         var req = URLRequest(url: info.downloadURL)
         req.setValue("TermBridgeHerdr/\(currentVersion)", forHTTPHeaderField: "User-Agent")
-        req.timeoutInterval = 120
+        req.timeoutInterval = 180
 
         let (tempDownloadURL, response) = try await URLSession.shared.download(for: req)
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
@@ -137,26 +158,68 @@ enum AppUpdater {
         let script = """
         #!/usr/bin/env bash
         set -euo pipefail
-        for _ in $(seq 1 40); do
+        TARGET="$1"
+        NEW_APP="$2"
+        WORKDIR="$3"
+        LOG="/tmp/termbridge-herdr-update.log"
+        exec >>"$LOG" 2>&1
+        echo "[$(date '+%H:%M:%S')] starting update -> $TARGET (waiting for pid \(pid))"
+
+        for _ in $(seq 1 60); do
           if ! kill -0 \(pid) 2>/dev/null; then break; fi
-          sleep 0.25
+          sleep 0.2
         done
-        rm -rf "$1"
-        cp -R "$2" "$1"
-        xattr -dr com.apple.quarantine "$1" 2>/dev/null || true
-        open -a "$1"
-        rm -rf "$3"
+        sleep 0.3
+
+        PARENT="$(dirname "$TARGET")"
+        mkdir -p "$PARENT"
+        STAGE="$PARENT/.TermBridgeHerdr-update-$$.app"
+        BACKUP="$PARENT/.TermBridgeHerdr-backup-$$.app"
+        rm -rf "$STAGE" "$BACKUP"
+
+        /usr/bin/ditto "$NEW_APP" "$STAGE"
+        xattr -dr com.apple.quarantine "$STAGE" 2>/dev/null || true
+
+        if [ -d "$TARGET" ]; then
+          mv "$TARGET" "$BACKUP"
+        fi
+        if mv "$STAGE" "$TARGET"; then
+          rm -rf "$BACKUP"
+        else
+          echo "swap failed, rolling back"
+          [ -d "$BACKUP" ] && mv "$BACKUP" "$TARGET"
+          open -n "$TARGET" || true
+          exit 1
+        fi
+
+        /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET" 2>/dev/null || true
+        echo "[$(date '+%H:%M:%S')] launching updated app: $TARGET"
+        open -n "$TARGET"
+        rm -rf "$WORKDIR"
         """
         let scriptURL = workDir.appendingPathComponent("apply-update.sh")
         try script.write(to: scriptURL, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
 
-        let launcher = Process()
-        launcher.executableURL = URL(fileURLWithPath: "/bin/bash")
-        launcher.arguments = [scriptURL.path, bundleURL.path, newAppURL.path, workDir.path]
-        launcher.standardOutput = FileHandle.nullDevice
-        launcher.standardError = FileHandle.nullDevice
-        try launcher.run()
+        // Detach completely via nohup background subshell so terminating the
+        // current app never sends SIGHUP or kills the swap script.
+        let detacher = Process()
+        detacher.executableURL = URL(fileURLWithPath: "/bin/sh")
+        detacher.arguments = [
+            "-c",
+            "nohup /bin/bash \"$1\" \"$2\" \"$3\" \"$4\" >/dev/null 2>&1 </dev/null &",
+            "_",
+            scriptURL.path,
+            targetAppURL.path,
+            newAppURL.path,
+            workDir.path,
+        ]
+        detacher.standardOutput = FileHandle.nullDevice
+        detacher.standardError = FileHandle.nullDevice
+        try detacher.run()
+        detacher.waitUntilExit()
+
+        try? await Task.sleep(nanoseconds: 250_000_000)
     }
 
     static func isNewerVersion(remote: String, current: String) -> Bool {
