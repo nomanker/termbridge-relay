@@ -1,8 +1,32 @@
 import RFB from './core/rfb.js';
+import { initLogging } from './core/util/logging.js';
+
+initLogging('info');
 
 const screenEl = document.getElementById('screen');
 let rfb = null;
 let channel = null;
+let framePollTimer = null;
+let frameTimeoutTimer = null;
+let firstFramePainted = false;
+let rxBytesTotal = 0;
+let rxChunksTotal = 0;
+let lastProgressBucket = -1;
+
+function logNative(level, msg) {
+  try {
+    if (window.VncBridge && typeof window.VncBridge.onLog === 'function') {
+      window.VncBridge.onLog(level, String(msg));
+    }
+  } catch (_) {}
+}
+
+window.addEventListener('error', (e) => {
+  logNative('E', `window.error: ${e.message || e} @ ${e.filename || ''}:${e.lineno || 0}`);
+});
+window.addEventListener('unhandledrejection', (e) => {
+  logNative('E', `unhandledrejection: ${e.reason && e.reason.message ? e.reason.message : e.reason}`);
+});
 
 function b64ToBytes(b64) {
   const bin = atob(b64);
@@ -63,6 +87,7 @@ class NativeBridgeChannel {
 
   _deliverOpen() {
     this.readyState = WebSocket.OPEN;
+    logNative('I', 'channel open');
     if (typeof this.onopen === 'function') {
       this.onopen({});
     }
@@ -71,12 +96,26 @@ class NativeBridgeChannel {
   _deliverData(b64) {
     if (this.readyState !== WebSocket.OPEN) return;
     const bytes = b64ToBytes(b64);
+    rxBytesTotal += bytes.length;
+    rxChunksTotal += 1;
+    if (rxChunksTotal === 1) {
+      logNative('I', `first rx chunk=${bytes.length}B`);
+    }
+    if (!firstFramePainted) {
+      const kb = Math.floor(rxBytesTotal / 1024);
+      const bucket = Math.floor(kb / 64);
+      if (bucket !== lastProgressBucket && kb >= 16) {
+        lastProgressBucket = bucket;
+        notifyStatus('connecting', `正在接收 Mac 画面（${kb} KB）…`);
+      }
+    }
     if (typeof this.onmessage === 'function') {
       this.onmessage({ data: bytes.buffer });
     }
   }
 
   _deliverError(message) {
+    logNative('E', `channel error: ${message}`);
     if (typeof this.onerror === 'function') {
       this.onerror({ message: message || 'tunnel error' });
     }
@@ -85,6 +124,7 @@ class NativeBridgeChannel {
   _deliverClose(reason) {
     if (this.readyState === WebSocket.CLOSED) return;
     this.readyState = WebSocket.CLOSED;
+    logNative('I', `channel close: ${reason}`);
     if (typeof this.onclose === 'function') {
       this.onclose({ code: 1006, reason: reason || 'closed', wasClean: false });
     }
@@ -97,7 +137,75 @@ function notifyStatus(state, detail) {
   }
 }
 
+function stopFrameWatchers() {
+  if (framePollTimer) {
+    clearInterval(framePollTimer);
+    framePollTimer = null;
+  }
+  if (frameTimeoutTimer) {
+    clearTimeout(frameTimeoutTimer);
+    frameTimeoutTimer = null;
+  }
+}
+
+function checkFirstFramePainted() {
+  if (firstFramePainted) return true;
+  const canvas = screenEl.querySelector('canvas');
+  if (!canvas || !canvas.width || !canvas.height) return false;
+  try {
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return false;
+    const pts = [
+      [Math.floor(canvas.width / 2), Math.floor(canvas.height / 2)],
+      [Math.floor(canvas.width / 4), Math.floor(canvas.height / 4)],
+      [Math.floor((canvas.width * 3) / 4), Math.floor((canvas.height * 3) / 4)],
+    ];
+    for (const [x, y] of pts) {
+      const px = ctx.getImageData(x, y, 1, 1).data;
+      if (px[3] === 255) {
+        firstFramePainted = true;
+        stopFrameWatchers();
+        logNative('I', `first frame painted canvas=${canvas.width}x${canvas.height} rx=${rxBytesTotal}B chunks=${rxChunksTotal}`);
+        // Force a layout rescale once canvas has real dimensions
+        if (rfb) {
+          rfb.scaleViewport = rfb.scaleViewport;
+        }
+        notifyStatus('connected', `${canvas.width}×${canvas.height}`);
+        return true;
+      }
+    }
+  } catch (err) {
+    logNative('W', `canvas readback err: ${err}`);
+    firstFramePainted = true;
+    stopFrameWatchers();
+    notifyStatus('connected', '');
+    return true;
+  }
+  return false;
+}
+
+function startFrameWatchers() {
+  stopFrameWatchers();
+  firstFramePainted = false;
+  framePollTimer = setInterval(() => {
+    checkFirstFramePainted();
+  }, 150);
+  frameTimeoutTimer = setTimeout(() => {
+    if (!firstFramePainted) {
+      const canvas = screenEl.querySelector('canvas');
+      const dim = canvas ? `${canvas.width}x${canvas.height}` : 'none';
+      logNative('W', `first frame timeout rx=${rxBytesTotal}B chunks=${rxChunksTotal} canvas=${dim}`);
+      notifyStatus('error', `已认证但未收到完整桌面画面（已收 ${Math.floor(rxBytesTotal / 1024)} KB），请点重新连接`);
+    }
+  }, 20000);
+}
+
 function cleanupRfb() {
+  stopFrameWatchers();
+  firstFramePainted = false;
+  rxBytesTotal = 0;
+  rxChunksTotal = 0;
+  lastProgressBucket = -1;
   if (rfb) {
     try { rfb.disconnect(); } catch (_) {}
     rfb = null;
@@ -121,23 +229,32 @@ function startSession() {
     rfb.background = '#0d1117';
 
     rfb.addEventListener('connect', () => {
-      notifyStatus('connected', '');
+      logNative('I', `rfb connect event rx=${rxBytesTotal}B`);
+      notifyStatus('connecting', '认证成功，正在接收 Mac 画面…');
+      if (!checkFirstFramePainted()) {
+        startFrameWatchers();
+      }
     });
 
     rfb.addEventListener('disconnect', (e) => {
+      stopFrameWatchers();
       const clean = e && e.detail && e.detail.clean;
+      logNative('I', `rfb disconnect clean=${clean} rx=${rxBytesTotal}B`);
       notifyStatus('disconnected', clean ? '连接已关闭' : '远程桌面连接已断开');
     });
 
     rfb.addEventListener('credentialsrequired', (e) => {
       const types = (e && e.detail && e.detail.types) || ['password'];
+      logNative('I', `credentialsrequired types=${JSON.stringify(types)}`);
       if (window.VncBridge) {
         window.VncBridge.onCredentialsRequired(JSON.stringify(types));
       }
     });
 
     rfb.addEventListener('securityfailure', (e) => {
+      stopFrameWatchers();
       const reason = (e && e.detail && e.detail.reason) || '认证失败，请检查 Mac 用户名与密码';
+      logNative('W', `securityfailure: ${reason}`);
       if (window.VncBridge) {
         window.VncBridge.onSecurityFailure(reason);
       }
@@ -145,6 +262,7 @@ function startSession() {
 
     rfb.addEventListener('desktopname', (e) => {
       const name = (e && e.detail && e.detail.name) || '';
+      logNative('I', `desktopname=${name}`);
       if (window.VncBridge && name) {
         window.VncBridge.onDesktopName(name);
       }
@@ -152,6 +270,7 @@ function startSession() {
 
     notifyStatus('connecting', '');
   } catch (err) {
+    logNative('E', `startSession error: ${err && err.message ? err.message : err}`);
     notifyStatus('error', String(err && err.message ? err.message : err));
   }
 }
@@ -250,7 +369,6 @@ window.__vnc = {
   },
   sendText: (text) => {
     if (!rfb || !text) return;
-    // ASCII printable characters can be typed directly; Unicode/Chinese uses RFB clipboard + Cmd+V
     const isAscii = /^[\x20-\x7e\n]+$/.test(text);
     if (isAscii) {
       for (const ch of text) {
@@ -268,6 +386,7 @@ window.__vnc = {
   disconnect: () => cleanupRfb(),
 };
 
+logNative('I', 'vnc.js loaded');
 if (window.VncBridge) {
   window.VncBridge.onPageReady();
 }
