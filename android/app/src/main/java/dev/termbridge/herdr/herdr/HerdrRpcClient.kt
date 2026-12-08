@@ -104,6 +104,59 @@ class HerdrRpcClient(
         }
     }
 
+    suspend fun createWorkspace(label: String? = null, cwd: String? = null): String? {
+        val params = JSONObject().put("focus", false)
+        label?.trim()?.takeIf { it.isNotEmpty() }?.let { params.put("label", it) }
+        cwd?.trim()?.takeIf { it.isNotEmpty() }?.let { params.put("cwd", it) }
+        val resp = call("workspace.create", params)
+        HerdrParser.checkOk(resp)
+        val result = resp.optJSONObject("result")
+        return result?.optJSONObject("pane")?.optString("pane_id")?.takeIf { it.isNotBlank() }
+            ?: result?.optString("pane_id")?.takeIf { it.isNotBlank() }
+    }
+
+    suspend fun renameWorkspace(workspaceId: String, label: String) {
+        val params = JSONObject()
+            .put("workspace_id", workspaceId)
+            .put("label", label.trim())
+        val resp = call("workspace.rename", params)
+        HerdrParser.checkOk(resp)
+    }
+
+    suspend fun createTab(workspaceId: String, label: String? = null, cwd: String? = null): String? {
+        val params = JSONObject()
+            .put("workspace_id", workspaceId)
+            .put("focus", false)
+        label?.trim()?.takeIf { it.isNotEmpty() }?.let { params.put("label", it) }
+        cwd?.trim()?.takeIf { it.isNotEmpty() }?.let { params.put("cwd", it) }
+        val resp = call("tab.create", params)
+        HerdrParser.checkOk(resp)
+        val result = resp.optJSONObject("result")
+        return result?.optJSONObject("pane")?.optString("pane_id")?.takeIf { it.isNotBlank() }
+            ?: result?.optString("pane_id")?.takeIf { it.isNotBlank() }
+            ?: result?.optJSONObject("tab")?.optString("tab_id")?.takeIf { it.isNotBlank() }
+    }
+
+    suspend fun renameTabOrPane(tabId: String?, paneId: String, label: String) {
+        val cleaned = label.trim()
+        val resp = if (!tabId.isNullOrBlank()) {
+            call(
+                "tab.rename",
+                JSONObject()
+                    .put("tab_id", tabId)
+                    .put("label", cleaned),
+            )
+        } else {
+            call(
+                "pane.rename",
+                JSONObject()
+                    .put("pane_id", paneId)
+                    .put("label", cleaned),
+            )
+        }
+        HerdrParser.checkOk(resp)
+    }
+
     suspend fun uploadImage(bytes: ByteArray, mime: String, name: String): String {
         val header = JSONObject()
             .put("mime", mime)

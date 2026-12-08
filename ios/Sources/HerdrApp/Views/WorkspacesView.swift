@@ -3,6 +3,20 @@ import SwiftUI
 struct WorkspacesView: View {
     @ObservedObject var controller: AppController
 
+    @State private var showCreateWorkspace = false
+    @State private var newWorkspaceLabel = ""
+    @State private var newWorkspaceCwd = ""
+
+    @State private var renameWorkspaceTarget: HerdrWorkspace? = nil
+    @State private var renameWorkspaceText = ""
+
+    @State private var createTabTarget: HerdrWorkspace? = nil
+    @State private var newTabLabel = ""
+    @State private var newTabCwd = ""
+
+    @State private var renameTabTarget: HerdrPane? = nil
+    @State private var renameTabText = ""
+
     private var relayDisplay: String {
         if !controller.discovery.relayName.isEmpty { return controller.discovery.relayName }
         let urlStr = controller.discovery.resolvedRelayUrl.isEmpty ? controller.config.relayUrl : controller.discovery.resolvedRelayUrl
@@ -67,6 +81,54 @@ struct WorkspacesView: View {
             contentBody
         }
         .background(HerdrColors.background.ignoresSafeArea())
+        .alert("新建 Herdr 工作区", isPresented: $showCreateWorkspace) {
+            TextField("工作区名称（可选）", text: $newWorkspaceLabel)
+            TextField("工作目录（可选，如 ~/workspace）", text: $newWorkspaceCwd)
+            Button("取消", role: .cancel) {}
+            Button("创建并打开") {
+                controller.createWorkspace(label: newWorkspaceLabel, cwd: newWorkspaceCwd)
+            }
+        }
+        .alert("重命名工作区", isPresented: Binding(
+            get: { renameWorkspaceTarget != nil },
+            set: { if !$0 { renameWorkspaceTarget = nil } }
+        )) {
+            TextField("工作区名称", text: $renameWorkspaceText)
+            Button("取消", role: .cancel) { renameWorkspaceTarget = nil }
+            Button("保存") {
+                if let ws = renameWorkspaceTarget {
+                    controller.renameWorkspace(workspaceId: ws.workspaceId, newLabel: renameWorkspaceText)
+                }
+                renameWorkspaceTarget = nil
+            }
+        }
+        .alert("在「\(createTabTarget?.label ?? "")」新建 Tab", isPresented: Binding(
+            get: { createTabTarget != nil },
+            set: { if !$0 { createTabTarget = nil } }
+        )) {
+            TextField("Tab 名称（可选）", text: $newTabLabel)
+            TextField("工作目录（可选）", text: $newTabCwd)
+            Button("取消", role: .cancel) { createTabTarget = nil }
+            Button("新建并进入") {
+                if let ws = createTabTarget {
+                    controller.createTab(workspaceId: ws.workspaceId, label: newTabLabel, cwd: newTabCwd)
+                }
+                createTabTarget = nil
+            }
+        }
+        .alert("重命名 Tab", isPresented: Binding(
+            get: { renameTabTarget != nil },
+            set: { if !$0 { renameTabTarget = nil } }
+        )) {
+            TextField("Tab 名称", text: $renameTabText)
+            Button("取消", role: .cancel) { renameTabTarget = nil }
+            Button("保存") {
+                if let pane = renameTabTarget {
+                    controller.renameTab(pane: pane, newLabel: renameTabText)
+                }
+                renameTabTarget = nil
+            }
+        }
     }
 
     private var headerBar: some View {
@@ -84,6 +146,17 @@ struct WorkspacesView: View {
                 }
             }
             Spacer()
+            if controller.selectedHost != nil {
+                Button {
+                    newWorkspaceLabel = ""
+                    newWorkspaceCwd = ""
+                    showCreateWorkspace = true
+                } label: {
+                    Image(systemName: "plus")
+                        .foregroundColor(HerdrColors.accent)
+                        .padding(8)
+                }
+            }
             Button {
                 controller.refreshSnapshotNow()
             } label: {
@@ -221,18 +294,41 @@ struct WorkspacesView: View {
 
     private func workspaceCard(_ ws: HerdrWorkspace) -> some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 8) {
                 Text(ws.label)
                     .font(.subheadline.weight(.semibold))
                     .foregroundColor(HerdrColors.textPrimary)
                     .lineLimit(1)
                 Spacer()
-                Text("\(ws.panes.count) 个窗口")
-                    .font(.caption2)
-                    .foregroundColor(HerdrColors.textSecondary)
+                Button {
+                    renameWorkspaceText = ws.label
+                    renameWorkspaceTarget = ws
+                } label: {
+                    Image(systemName: "pencil")
+                        .font(.caption)
+                        .foregroundColor(HerdrColors.textSecondary)
+                        .padding(5)
+                }
+                Button {
+                    newTabLabel = ""
+                    newTabCwd = ws.panes.first(where: { !($0.cwd ?? "").isEmpty })?.cwd ?? ""
+                    createTabTarget = ws
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "plus")
+                            .font(.caption2.weight(.semibold))
+                        Text("Tab")
+                            .font(.caption2.weight(.medium))
+                    }
+                    .foregroundColor(HerdrColors.accent)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(HerdrColors.accent.opacity(0.16))
+                    .clipShape(Capsule())
+                }
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.vertical, 8)
             .background(HerdrColors.surfaceElevated.opacity(0.7))
 
             ForEach(Array(ws.panes.enumerated()), id: \.element.id) { idx, pane in
@@ -300,6 +396,17 @@ struct WorkspacesView: View {
                 }
 
                 Spacer(minLength: 4)
+
+                Button {
+                    renameTabText = pane.displayTitle
+                    renameTabTarget = pane
+                } label: {
+                    Image(systemName: "pencil")
+                        .font(.caption)
+                        .foregroundColor(HerdrColors.textSecondary)
+                        .padding(6)
+                }
+                .buttonStyle(.plain)
 
                 Text(statusLabel)
                     .font(.caption2.weight(.medium))

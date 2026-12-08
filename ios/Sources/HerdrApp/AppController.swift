@@ -95,7 +95,7 @@ final class AppController: ObservableObject {
     }
 
     static var appVersion: String {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.10.1"
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.10.2"
     }
 
     init() {
@@ -327,6 +327,97 @@ final class AppController: ObservableObject {
     func refreshSnapshotNow() {
         guard let hostId = selectedHostId else { return }
         Task { await loadSnapshot(hostId: hostId, showSpinner: true) }
+    }
+
+    func createWorkspace(label: String, cwd: String, openAfterCreate: Bool = true) {
+        guard let hostId = selectedHostId else { return }
+        Task {
+            do {
+                let tunnel = await getOrCreateTunnel(hostId: hostId)
+                let createdRef = try await tunnel.createWorkspace(label: label, cwd: cwd)
+                let snap = try await tunnel.snapshot()
+                guard selectedHostId == hostId else { return }
+                snapshot = snap
+                snapshotLoading = false
+                snapshotError = nil
+                if openAfterCreate {
+                    let target = snap.workspaces.flatMap(\.panes)
+                        .first { $0.paneId == createdRef || (createdRef != nil && $0.tabId == createdRef) }
+                        ?? snap.workspaces.last?.panes.last
+                    if let target {
+                        openPane(target)
+                    }
+                }
+            } catch {
+                closeActiveTunnel()
+                snapshotError = "新建工作区失败: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func renameWorkspace(workspaceId: String, newLabel: String) {
+        let cleaned = newLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, let hostId = selectedHostId else { return }
+        Task {
+            do {
+                let tunnel = await getOrCreateTunnel(hostId: hostId)
+                try await tunnel.renameWorkspace(workspaceId: workspaceId, label: cleaned)
+                await loadSnapshot(hostId: hostId, showSpinner: false)
+            } catch {
+                closeActiveTunnel()
+                snapshotError = "重命名工作区失败: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func createTab(workspaceId: String, label: String, cwd: String, openAfterCreate: Bool = true) {
+        guard let hostId = selectedHostId else { return }
+        let existingIds = Set(snapshot?.workspaces.flatMap(\.panes).map(\.paneId) ?? [])
+        Task {
+            do {
+                let tunnel = await getOrCreateTunnel(hostId: hostId)
+                let createdRef = try await tunnel.createTab(workspaceId: workspaceId, label: label, cwd: cwd)
+                let snap = try await tunnel.snapshot()
+                guard selectedHostId == hostId else { return }
+                snapshot = snap
+                snapshotLoading = false
+                snapshotError = nil
+                if openAfterCreate {
+                    let wsPanes = snap.workspaces.first(where: { $0.workspaceId == workspaceId })?.panes ?? []
+                    let target = wsPanes.first { $0.paneId == createdRef || (createdRef != nil && $0.tabId == createdRef) }
+                        ?? wsPanes.first { !existingIds.contains($0.paneId) }
+                        ?? wsPanes.last
+                    if let target {
+                        openPane(target)
+                    }
+                }
+            } catch {
+                closeActiveTunnel()
+                snapshotError = "新建 Tab 失败: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func renameTab(pane: HerdrPane, newLabel: String) {
+        let cleaned = newLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, let hostId = paneViewer?.host.hostId ?? selectedHostId else { return }
+        Task {
+            do {
+                let tunnel = await getOrCreateTunnel(hostId: hostId)
+                try await tunnel.renameTabOrPane(tabId: pane.tabId, paneId: pane.paneId, label: cleaned)
+                if var v = paneViewer,
+                   (v.pane.paneId == pane.paneId || (pane.tabId != nil && v.pane.tabId == pane.tabId)) {
+                    v.pane.title = cleaned
+                    paneViewer = v
+                }
+                await loadSnapshot(hostId: hostId, showSpinner: false)
+            } catch {
+                closeActiveTunnel()
+                let err = "重命名 Tab 失败: \(error.localizedDescription)"
+                snapshotError = err
+                paneViewer?.error = err
+            }
+        }
     }
 
     func openPane(_ pane: HerdrPane) {

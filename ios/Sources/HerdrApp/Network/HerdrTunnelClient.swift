@@ -150,6 +150,87 @@ actor HerdrTunnelClient {
         }
     }
 
+    func createWorkspace(label: String? = nil, cwd: String? = nil) async throws -> String? {
+        var params: [String: Any] = ["focus": false]
+        if let l = label?.trimmingCharacters(in: .whitespacesAndNewlines), !l.isEmpty {
+            params["label"] = l
+        }
+        if let c = cwd?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
+            params["cwd"] = c
+        }
+        let d = try await callHerdr(method: "workspace.create", params: params)
+        if let root = try JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            try HerdrParser.checkOk(root)
+            if let result = root["result"] as? [String: Any] {
+                if let pane = result["pane"] as? [String: Any], let pid = pane["pane_id"] as? String, !pid.isEmpty {
+                    return pid
+                }
+                if let pid = result["pane_id"] as? String, !pid.isEmpty {
+                    return pid
+                }
+            }
+        }
+        return nil
+    }
+
+    func renameWorkspace(workspaceId: String, label: String) async throws {
+        let d = try await callHerdr(method: "workspace.rename", params: [
+            "workspace_id": workspaceId,
+            "label": label.trimmingCharacters(in: .whitespacesAndNewlines),
+        ])
+        if let root = try JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            try HerdrParser.checkOk(root)
+        }
+    }
+
+    func createTab(workspaceId: String, label: String? = nil, cwd: String? = nil) async throws -> String? {
+        var params: [String: Any] = [
+            "workspace_id": workspaceId,
+            "focus": false,
+        ]
+        if let l = label?.trimmingCharacters(in: .whitespacesAndNewlines), !l.isEmpty {
+            params["label"] = l
+        }
+        if let c = cwd?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
+            params["cwd"] = c
+        }
+        let d = try await callHerdr(method: "tab.create", params: params)
+        if let root = try JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            try HerdrParser.checkOk(root)
+            if let result = root["result"] as? [String: Any] {
+                if let pane = result["pane"] as? [String: Any], let pid = pane["pane_id"] as? String, !pid.isEmpty {
+                    return pid
+                }
+                if let pid = result["pane_id"] as? String, !pid.isEmpty {
+                    return pid
+                }
+                if let tab = result["tab"] as? [String: Any], let tid = tab["tab_id"] as? String, !tid.isEmpty {
+                    return tid
+                }
+            }
+        }
+        return nil
+    }
+
+    func renameTabOrPane(tabId: String?, paneId: String, label: String) async throws {
+        let cleaned = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let d: Data
+        if let tabId, !tabId.isEmpty {
+            d = try await callHerdr(method: "tab.rename", params: [
+                "tab_id": tabId,
+                "label": cleaned,
+            ])
+        } else {
+            d = try await callHerdr(method: "pane.rename", params: [
+                "pane_id": paneId,
+                "label": cleaned,
+            ])
+        }
+        if let root = try JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            try HerdrParser.checkOk(root)
+        }
+    }
+
     // MARK: - Upload & Download Streams
 
     func uploadImage(bytes: Data, mime: String, name: String) async throws -> String {

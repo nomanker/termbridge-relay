@@ -32,6 +32,8 @@ struct PaneView: View {
     @State private var inputText = ""
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var showFilesSheet = false
+    @State private var showRenameAlert = false
+    @State private var renameText = ""
     @State private var hasInitialScrolled = false
     @State private var toastHint: String? = nil
 
@@ -77,6 +79,13 @@ struct PaneView: View {
             .sheet(isPresented: $showFilesSheet) {
                 RemoteFilesSheet(controller: controller)
             }
+            .alert("重命名 Tab", isPresented: $showRenameAlert) {
+                TextField("Tab 名称", text: $renameText)
+                Button("取消", role: .cancel) {}
+                Button("保存") {
+                    controller.renameTab(pane: viewer.pane, newLabel: renameText)
+                }
+            }
             .onChange(of: selectedPhotoItems) { _, items in
                 guard !items.isEmpty else { return }
                 let picked = items
@@ -107,25 +116,34 @@ struct PaneView: View {
                     .padding(8)
             }
 
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 6) {
-                    Text(viewer.pane.displayTitle)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(HerdrColors.textPrimary)
+            Button {
+                renameText = viewer.pane.displayTitle
+                showRenameAlert = true
+            } label: {
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 5) {
+                        Text(viewer.pane.displayTitle)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(HerdrColors.textPrimary)
+                            .lineLimit(1)
+                        Image(systemName: "pencil")
+                            .font(.caption2)
+                            .foregroundColor(HerdrColors.textSecondary.opacity(0.8))
+                        Text(statusText)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(statusColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(statusColor.opacity(0.16))
+                            .clipShape(Capsule())
+                    }
+                    Text("\(viewer.host.name) · \(viewer.pane.workspaceLabel) · \(viewer.pane.paneId)")
+                        .font(.caption2)
+                        .foregroundColor(HerdrColors.textSecondary)
                         .lineLimit(1)
-                    Text(statusText)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(statusColor)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(statusColor.opacity(0.16))
-                        .clipShape(Capsule())
                 }
-                Text("\(viewer.host.name) · \(viewer.pane.workspaceLabel) · \(viewer.pane.paneId)")
-                    .font(.caption2)
-                    .foregroundColor(HerdrColors.textSecondary)
-                    .lineLimit(1)
             }
+            .buttonStyle(.plain)
             Spacer(minLength: 4)
 
             Button {

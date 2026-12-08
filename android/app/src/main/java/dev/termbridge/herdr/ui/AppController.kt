@@ -462,6 +462,105 @@ class AppController(
         }
     }
 
+    fun createWorkspace(label: String, cwd: String, openAfterCreate: Boolean = true) {
+        val hostId = _uiState.value.selectedHostId ?: return
+        scope.launch(Dispatchers.IO) {
+            try {
+                val rpc = getOrCreateRpc(hostId)
+                val createdRef = rpc.createWorkspace(label = label, cwd = cwd)
+                val snap = rpc.snapshot()
+                _uiState.update {
+                    it.copy(snapshot = snap, snapshotLoading = false, snapshotError = null)
+                }
+                if (openAfterCreate) {
+                    val target = snap.workspaces.flatMap { it.panes }
+                        .firstOrNull { it.paneId == createdRef || (createdRef != null && it.tabId == createdRef) }
+                        ?: snap.workspaces.lastOrNull()?.panes?.lastOrNull()
+                    if (target != null) {
+                        scope.launch(Dispatchers.Main) { openPane(target) }
+                    }
+                }
+            } catch (e: Exception) {
+                resetRpcIfBroken(hostId)
+                _uiState.update { it.copy(snapshotError = "新建工作区失败: ${e.message ?: "未知错误"}") }
+            }
+        }
+    }
+
+    fun renameWorkspace(workspaceId: String, newLabel: String) {
+        val cleaned = newLabel.trim()
+        if (cleaned.isEmpty()) return
+        val hostId = _uiState.value.selectedHostId ?: return
+        scope.launch(Dispatchers.IO) {
+            try {
+                val rpc = getOrCreateRpc(hostId)
+                rpc.renameWorkspace(workspaceId, cleaned)
+                loadSnapshot(hostId, showSpinner = false)
+            } catch (e: Exception) {
+                resetRpcIfBroken(hostId)
+                _uiState.update { it.copy(snapshotError = "重命名工作区失败: ${e.message ?: "未知错误"}") }
+            }
+        }
+    }
+
+    fun createTab(workspaceId: String, label: String, cwd: String, openAfterCreate: Boolean = true) {
+        val hostId = _uiState.value.selectedHostId ?: return
+        val existingPaneIds = _uiState.value.snapshot?.workspaces
+            ?.flatMap { it.panes }?.map { it.paneId }?.toSet().orEmpty()
+        scope.launch(Dispatchers.IO) {
+            try {
+                val rpc = getOrCreateRpc(hostId)
+                val createdRef = rpc.createTab(workspaceId = workspaceId, label = label, cwd = cwd)
+                val snap = rpc.snapshot()
+                _uiState.update {
+                    it.copy(snapshot = snap, snapshotLoading = false, snapshotError = null)
+                }
+                if (openAfterCreate) {
+                    val wsPanes = snap.workspaces.firstOrNull { it.workspaceId == workspaceId }?.panes.orEmpty()
+                    val target = wsPanes.firstOrNull { it.paneId == createdRef || (createdRef != null && it.tabId == createdRef) }
+                        ?: wsPanes.firstOrNull { it.paneId !in existingPaneIds }
+                        ?: wsPanes.lastOrNull()
+                    if (target != null) {
+                        scope.launch(Dispatchers.Main) { openPane(target) }
+                    }
+                }
+            } catch (e: Exception) {
+                resetRpcIfBroken(hostId)
+                _uiState.update { it.copy(snapshotError = "新建 Tab 失败: ${e.message ?: "未知错误"}") }
+            }
+        }
+    }
+
+    fun renameTab(pane: HerdrPane, newLabel: String) {
+        val cleaned = newLabel.trim()
+        if (cleaned.isEmpty()) return
+        val hostId = _uiState.value.paneViewer?.host?.hostId ?: _uiState.value.selectedHostId ?: return
+        scope.launch(Dispatchers.IO) {
+            try {
+                val rpc = getOrCreateRpc(hostId)
+                rpc.renameTabOrPane(pane.tabId, pane.paneId, cleaned)
+                _uiState.update { state ->
+                    val updatedViewer = state.paneViewer?.let { v ->
+                        if (v.pane.paneId == pane.paneId || (pane.tabId != null && v.pane.tabId == pane.tabId)) {
+                            v.copy(pane = v.pane.copy(title = cleaned))
+                        } else v
+                    }
+                    state.copy(paneViewer = updatedViewer)
+                }
+                loadSnapshot(hostId, showSpinner = false)
+            } catch (e: Exception) {
+                resetRpcIfBroken(hostId)
+                _uiState.update { state ->
+                    val err = "重命名 Tab 失败: ${e.message ?: "未知错误"}"
+                    state.copy(
+                        snapshotError = err,
+                        paneViewer = state.paneViewer?.copy(error = err),
+                    )
+                }
+            }
+        }
+    }
+
     fun openPane(pane: HerdrPane) {
         val host = _uiState.value.selectedHost ?: return
         val queued = _uiState.value.queuedSharedImages

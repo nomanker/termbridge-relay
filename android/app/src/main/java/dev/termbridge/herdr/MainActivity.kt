@@ -113,6 +113,10 @@ class MainActivity : ComponentActivity() {
                         onRefresh = { controller.refreshSnapshotNow() },
                         onOpenSettings = { controller.openPairingScreen() },
                         onOpenPane = { controller.openPane(it) },
+                        onCreateWorkspace = { label, cwd -> controller.createWorkspace(label, cwd) },
+                        onRenameWorkspace = { id, label -> controller.renameWorkspace(id, label) },
+                        onCreateTab = { wsId, label, cwd -> controller.createTab(wsId, label, cwd) },
+                        onRenameTab = { pane, label -> controller.renameTab(pane, label) },
                         onClearSharedImages = { controller.clearQueuedSharedImages() },
                         onInstallUpdate = {
                             controller.downloadAndInstallUpdate(this) {
@@ -146,6 +150,7 @@ class MainActivity : ComponentActivity() {
                                 onRemoveAttachment = { id -> controller.removeAttachment(id) },
                                 onRetryAttachment = { id -> controller.retryAttachment(id) },
                                 onDownloadFile = { path -> controller.downloadRemoteFile(this, path) },
+                                onRenameTab = { newName -> controller.renameTab(viewer.pane, newName) },
                                 onSendMessage = { text, enter -> controller.sendComposerMessage(text, enter) },
                                 onSendKey = { key -> controller.sendKeys(key) },
                             )

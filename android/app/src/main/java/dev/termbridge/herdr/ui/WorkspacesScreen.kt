@@ -24,10 +24,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -37,9 +40,15 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -64,9 +73,17 @@ fun WorkspacesScreen(
     onRefresh: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenPane: (HerdrPane) -> Unit,
+    onCreateWorkspace: (label: String, cwd: String) -> Unit,
+    onRenameWorkspace: (workspaceId: String, newLabel: String) -> Unit,
+    onCreateTab: (workspaceId: String, label: String, cwd: String) -> Unit,
+    onRenameTab: (pane: HerdrPane, newLabel: String) -> Unit,
     onClearSharedImages: () -> Unit,
     onInstallUpdate: () -> Unit,
 ) {
+    var showCreateWorkspaceDialog by remember { mutableStateOf(false) }
+    var renameWorkspaceTarget by remember { mutableStateOf<HerdrWorkspace?>(null) }
+    var createTabWorkspace by remember { mutableStateOf<HerdrWorkspace?>(null) }
+    var renameTabTarget by remember { mutableStateOf<HerdrPane?>(null) }
     val activeUrlForHost = state.discovery.resolvedRelayUrl.ifBlank { state.config.relayUrl }
     val relayDisplay = state.discovery.relayName.ifBlank {
         runCatching { URI(activeUrlForHost).host }.getOrNull().orEmpty().ifBlank { "Relay" }
@@ -124,6 +141,15 @@ fun WorkspacesScreen(
                         fontSize = 12.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (state.selectedHost != null) {
+                IconButton(onClick = { showCreateWorkspaceDialog = true }) {
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = "新建工作区",
+                        tint = HerdrColors.Accent,
                     )
                 }
             }
@@ -383,7 +409,13 @@ fun WorkspacesScreen(
                             }
                         }
                         items(state.snapshot.workspaces, key = { it.workspaceId }) { workspace ->
-                            WorkspaceCard(workspace = workspace, onOpenPane = onOpenPane)
+                            WorkspaceCard(
+                                workspace = workspace,
+                                onOpenPane = onOpenPane,
+                                onRenameWorkspace = { renameWorkspaceTarget = workspace },
+                                onCreateTab = { createTabWorkspace = workspace },
+                                onRenameTab = { pane -> renameTabTarget = pane },
+                            )
                         }
                         item { Spacer(modifier = Modifier.height(12.dp)) }
                     }
@@ -391,12 +423,158 @@ fun WorkspacesScreen(
             }
         }
     }
+
+    if (showCreateWorkspaceDialog) {
+        var wsLabel by remember { mutableStateOf("") }
+        var wsCwd by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showCreateWorkspaceDialog = false },
+            containerColor = HerdrColors.Surface,
+            title = { Text("新建 Herdr 工作区", color = HerdrColors.TextPrimary, fontSize = 16.sp) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = wsLabel,
+                        onValueChange = { wsLabel = it },
+                        label = { Text("工作区名称（可选）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = wsCwd,
+                        onValueChange = { wsCwd = it },
+                        label = { Text("工作目录（可选，如 ~/workspace）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showCreateWorkspaceDialog = false
+                        onCreateWorkspace(wsLabel.trim(), wsCwd.trim())
+                    },
+                ) {
+                    Text("创建并打开")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCreateWorkspaceDialog = false }) { Text("取消") }
+            },
+        )
+    }
+
+    renameWorkspaceTarget?.let { ws ->
+        var text by remember(ws.workspaceId) { mutableStateOf(ws.label) }
+        AlertDialog(
+            onDismissRequest = { renameWorkspaceTarget = null },
+            containerColor = HerdrColors.Surface,
+            title = { Text("重命名工作区", color = HerdrColors.TextPrimary, fontSize = 16.sp) },
+            text = {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    label = { Text("工作区名称") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = text.isNotBlank(),
+                    onClick = {
+                        val next = text.trim()
+                        renameWorkspaceTarget = null
+                        onRenameWorkspace(ws.workspaceId, next)
+                    },
+                ) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameWorkspaceTarget = null }) { Text("取消") }
+            },
+        )
+    }
+
+    createTabWorkspace?.let { ws ->
+        val defaultCwd = ws.panes.firstOrNull { !it.cwd.isNullOrBlank() }?.cwd.orEmpty()
+        var tabLabel by remember(ws.workspaceId) { mutableStateOf("") }
+        var tabCwd by remember(ws.workspaceId) { mutableStateOf(defaultCwd) }
+        AlertDialog(
+            onDismissRequest = { createTabWorkspace = null },
+            containerColor = HerdrColors.Surface,
+            title = { Text("在「${ws.label}」新建 Tab", color = HerdrColors.TextPrimary, fontSize = 16.sp) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = tabLabel,
+                        onValueChange = { tabLabel = it },
+                        label = { Text("Tab 名称（可选）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = tabCwd,
+                        onValueChange = { tabCwd = it },
+                        label = { Text("工作目录（可选）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        createTabWorkspace = null
+                        onCreateTab(ws.workspaceId, tabLabel.trim(), tabCwd.trim())
+                    },
+                ) { Text("新建并进入") }
+            },
+            dismissButton = {
+                TextButton(onClick = { createTabWorkspace = null }) { Text("取消") }
+            },
+        )
+    }
+
+    renameTabTarget?.let { pane ->
+        var text by remember(pane.paneId) { mutableStateOf(pane.displayTitle) }
+        AlertDialog(
+            onDismissRequest = { renameTabTarget = null },
+            containerColor = HerdrColors.Surface,
+            title = { Text("重命名 Tab", color = HerdrColors.TextPrimary, fontSize = 16.sp) },
+            text = {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    label = { Text("Tab 名称") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = text.isNotBlank(),
+                    onClick = {
+                        val next = text.trim()
+                        renameTabTarget = null
+                        onRenameTab(pane, next)
+                    },
+                ) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTabTarget = null }) { Text("取消") }
+            },
+        )
+    }
 }
 
 @Composable
 private fun WorkspaceCard(
     workspace: HerdrWorkspace,
     onOpenPane: (HerdrPane) -> Unit,
+    onRenameWorkspace: () -> Unit,
+    onCreateTab: () -> Unit,
+    onRenameTab: (HerdrPane) -> Unit,
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = HerdrColors.Surface),
@@ -409,7 +587,7 @@ private fun WorkspaceCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(HerdrColors.SurfaceElevated.copy(alpha = 0.65f))
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                    .padding(start = 14.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -421,18 +599,55 @@ private fun WorkspaceCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    text = "${workspace.panes.size} 个窗口",
-                    color = HerdrColors.TextSecondary,
-                    fontSize = 11.5.sp,
-                )
+                IconButton(
+                    onClick = onRenameWorkspace,
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Edit,
+                        contentDescription = "重命名工作区",
+                        tint = HerdrColors.TextSecondary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+                Spacer(modifier = Modifier.width(4.dp))
+                Surface(
+                    color = HerdrColors.Accent.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(onClick = onCreateTab),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Add,
+                            contentDescription = null,
+                            tint = HerdrColors.Accent,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                            text = "Tab",
+                            color = HerdrColors.Accent,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
             }
 
             workspace.panes.forEachIndexed { index, pane ->
                 if (index > 0) {
                     HorizontalDivider(color = HerdrColors.Border.copy(alpha = 0.6f))
                 }
-                PaneRow(pane = pane, onClick = { onOpenPane(pane) })
+                PaneRow(
+                    pane = pane,
+                    onClick = { onOpenPane(pane) },
+                    onRename = { onRenameTab(pane) },
+                )
             }
         }
     }
@@ -442,6 +657,7 @@ private fun WorkspaceCard(
 private fun PaneRow(
     pane: HerdrPane,
     onClick: () -> Unit,
+    onRename: () -> Unit,
 ) {
     val (statusText, statusColor) = formatPaneStatus(pane.status)
 
@@ -534,7 +750,21 @@ private fun PaneRow(
             }
         }
 
-        Spacer(modifier = Modifier.width(8.dp))
+        Spacer(modifier = Modifier.width(4.dp))
+
+        IconButton(
+            onClick = onRename,
+            modifier = Modifier.size(32.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.Edit,
+                contentDescription = "重命名 Tab",
+                tint = HerdrColors.TextSecondary,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+
+        Spacer(modifier = Modifier.width(4.dp))
 
         Surface(
             color = statusColor.copy(alpha = 0.15f),

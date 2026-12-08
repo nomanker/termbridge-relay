@@ -11,6 +11,7 @@ data class HerdrWorkspace(
 
 data class HerdrPane(
     val paneId: String,
+    val tabId: String? = null,
     val workspaceId: String,
     val workspaceLabel: String,
     val title: String,
@@ -107,7 +108,8 @@ object HerdrParser {
             val paneId = p.optString("pane_id").ifBlank { continue }
             val wsId = p.optString("workspace_id").ifBlank { "default" }
             val wsLabel = workspaceLabels[wsId] ?: wsId
-            val tabInfo = p.optString("tab_id").takeIf { it.isNotBlank() }?.let { tabsById[it] }
+            val tabId = p.optString("tab_id").takeIf { it.isNotBlank() }
+            val tabInfo = tabId?.let { tabsById[it] }
             val agentInfo = agentsByPane[paneId]
 
             val cwd = firstNonBlank(
@@ -150,6 +152,7 @@ object HerdrParser {
 
             val pane = HerdrPane(
                 paneId = paneId,
+                tabId = tabId,
                 workspaceId = wsId,
                 workspaceLabel = wsLabel,
                 title = resolvedTitle,

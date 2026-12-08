@@ -15,9 +15,10 @@ public struct HerdrWorkspace: Identifiable, Equatable {
 
 public struct HerdrPane: Identifiable, Equatable {
     public let paneId: String
+    public let tabId: String?
     public let workspaceId: String
     public let workspaceLabel: String
-    public let title: String
+    public var title: String
     public let subtitle: String?
     public let agent: String?
     public let status: String
@@ -44,6 +45,7 @@ public struct HerdrPane: Identifiable, Equatable {
 
     public init(
         paneId: String,
+        tabId: String? = nil,
         workspaceId: String,
         workspaceLabel: String,
         title: String,
@@ -56,6 +58,7 @@ public struct HerdrPane: Identifiable, Equatable {
         revision: Int64
     ) {
         self.paneId = paneId
+        self.tabId = tabId
         self.workspaceId = workspaceId
         self.workspaceLabel = workspaceLabel
         self.title = title
@@ -166,7 +169,8 @@ public enum HerdrParser {
                     workspaceLabels[wsId] = wsId
                 }
                 let wsLabel = workspaceLabels[wsId] ?? wsId
-                let tabInfo = (p["tab_id"] as? String).flatMap { tabsById[$0] }
+                let tabId = (p["tab_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                let tabInfo = tabId.flatMap { tabsById[$0] }
                 let agentInfo = agentsByPane[paneId]
 
                 let cwd = firstNonBlank([
@@ -209,6 +213,7 @@ public enum HerdrParser {
 
                 let pane = HerdrPane(
                     paneId: paneId,
+                    tabId: tabId,
                     workspaceId: wsId,
                     workspaceLabel: wsLabel,
                     title: resolvedTitle,

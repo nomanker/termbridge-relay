@@ -52,11 +52,13 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -69,6 +71,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -135,6 +138,7 @@ fun PaneScreen(
     onRemoveAttachment: (String) -> Unit,
     onRetryAttachment: (String) -> Unit,
     onDownloadFile: (String) -> Unit,
+    onRenameTab: (String) -> Unit,
     onSendMessage: (String, Boolean) -> Unit,
     onSendKey: (String) -> Unit,
 ) {
@@ -145,6 +149,7 @@ fun PaneScreen(
     val coroutineScope = rememberCoroutineScope()
     var hasInitialScrolled by remember(viewer.pane.paneId) { mutableStateOf(false) }
     var showFilesSheet by remember { mutableStateOf(false) }
+    var showRenameDialog by remember { mutableStateOf(false) }
 
     val currentFileClick by rememberUpdatedState<(String) -> Unit> { remotePath ->
         val existing = viewer.downloads[remotePath]
@@ -255,10 +260,14 @@ fun PaneScreen(
                     tint = HerdrColors.TextPrimary,
                 )
             }
-            Column(modifier = Modifier.weight(1f)) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable { showRenameDialog = true },
+            ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
                     Text(
                         text = viewer.pane.displayTitle,
@@ -268,6 +277,12 @@ fun PaneScreen(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Icon(
+                        imageVector = Icons.Default.Edit,
+                        contentDescription = "重命名 Tab",
+                        tint = HerdrColors.TextSecondary.copy(alpha = 0.75f),
+                        modifier = Modifier.size(13.dp),
                     )
                     Surface(
                         color = statusColor.copy(alpha = 0.16f),
@@ -745,6 +760,39 @@ fun PaneScreen(
                 }
             }
         }
+    }
+
+    if (showRenameDialog) {
+        var newName by remember(viewer.pane.paneId, viewer.pane.displayTitle) {
+            mutableStateOf(viewer.pane.displayTitle)
+        }
+        AlertDialog(
+            onDismissRequest = { showRenameDialog = false },
+            containerColor = HerdrColors.Surface,
+            title = { Text("重命名 Tab", color = HerdrColors.TextPrimary, fontSize = 16.sp) },
+            text = {
+                OutlinedTextField(
+                    value = newName,
+                    onValueChange = { newName = it },
+                    label = { Text("Tab 名称") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = newName.isNotBlank(),
+                    onClick = {
+                        val next = newName.trim()
+                        showRenameDialog = false
+                        onRenameTab(next)
+                    },
+                ) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRenameDialog = false }) { Text("取消") }
+            },
+        )
     }
 
     if (showFilesSheet) {
