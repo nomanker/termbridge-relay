@@ -261,6 +261,8 @@ defmodule TermbridgeRelay.Herdr.DownloadStream do
       ".md" -> "text/markdown"
       ".txt" -> "text/plain"
       ".log" -> "text/plain"
+      ext when ext in [".kt", ".kts", ".java", ".swift", ".ex", ".exs", ".ts", ".tsx", ".js", ".py", ".sh", ".yaml", ".yml", ".toml", ".xml"] ->
+        "text/plain"
       ".csv" -> "text/csv"
       ".html" -> "text/html"
       _ -> "application/octet-stream"

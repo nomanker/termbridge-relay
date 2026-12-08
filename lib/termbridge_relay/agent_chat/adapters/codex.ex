@@ -23,6 +23,8 @@ defmodule TermbridgeRelay.AgentChat.Adapters.Codex do
     "# AGENTS.md instructions"
   ]
 
+  @codex_rollout_re ~r/(\/.+\/\.codex\/sessions\/[^\n]+\.jsonl)$/
+
   @impl true
   def provider, do: "codex"
 
@@ -42,7 +44,7 @@ defmodule TermbridgeRelay.AgentChat.Adapters.Codex do
         find_verified_rollout(id)
 
       _ ->
-        {:error, "Herdr 未上报该 Codex 会话的 agent_session 标识"}
+        locate_from_process_info(pane_ctx[:process_info])
     end
   end
 
@@ -112,6 +114,73 @@ defmodule TermbridgeRelay.AgentChat.Adapters.Codex do
   end
 
   # --- Verification & Locator ---
+
+  defp locate_from_process_info(%{"foreground_processes" => procs}) when is_list(procs) do
+    codex_proc =
+      Enum.find(procs, fn p ->
+        name = String.downcase(to_string(p["name"] || p["argv0"] || ""))
+        name == "codex" or String.contains?(String.downcase(to_string(p["cmdline"] || "")), "codex")
+      end)
+
+    case codex_proc do
+      %{"pid" => pid} when is_integer(pid) and pid > 0 ->
+        case lookup_rollout_via_lsof(pid) do
+          {:ok, path} ->
+            sid = read_session_meta_id(path) || Path.basename(path, ".jsonl")
+            {:ok, %{session_id: sid, path: path}}
+
+          :none ->
+            {:error, "Herdr 未上报该 Codex 会话的 agent_session（可在该 Mac 运行 herdr integration install codex）"}
+        end
+
+      _ ->
+        {:error, "Herdr 未上报该 Codex 会话的 agent_session（可在该 Mac 运行 herdr integration install codex）"}
+    end
+  end
+
+  defp locate_from_process_info(_) do
+    {:error, "Herdr 未上报该 Codex 会话的 agent_session（可在该 Mac 运行 herdr integration install codex）"}
+  end
+
+  defp lookup_rollout_via_lsof(pid) do
+    case System.cmd("lsof", ["-Fn", "-p", Integer.to_string(pid)], stderr_to_stdout: true) do
+      {out, 0} ->
+        out
+        |> String.split("\n", trim: true)
+        |> Enum.find_value(:none, fn line ->
+          case Regex.run(@codex_rollout_re, line) do
+            [_, path] -> if File.regular?(path), do: {:ok, path}, else: nil
+            _ -> nil
+          end
+        end)
+
+      _ ->
+        :none
+    end
+  rescue
+    _ -> :none
+  end
+
+  defp read_session_meta_id(path) do
+    case File.open(path, [:read, :utf8]) do
+      {:ok, io} ->
+        try do
+          first_lines = for _ <- 1..5, line = IO.read(io, :line), is_binary(line), do: line
+
+          Enum.find_value(first_lines, fn line ->
+            case decode_json_line(line) do
+              %{"type" => "session_meta", "payload" => p} when is_map(p) -> p["id"] || p["session_id"]
+              _ -> nil
+            end
+          end)
+        after
+          File.close(io)
+        end
+
+      _ ->
+        nil
+    end
+  end
 
   defp find_verified_rollout(id) do
     # Strictly avoid wildcards from untrusted ID characters.

@@ -947,7 +947,23 @@ fun PaneScreen(
                     )
                 }
 
-                if (viewer.detectedFiles.isEmpty()) {
+                val detectedByPath = viewer.detectedFiles.associateBy { it.remotePath }
+                val extraFromDownloads = viewer.downloads.keys
+                    .filterNot { it in detectedByPath }
+                    .map { path ->
+                        val cleaned = path.trim()
+                        val idx = cleaned.lastIndexOf('/')
+                        val name = if (idx >= 0 && idx < cleaned.length - 1) cleaned.substring(idx + 1) else cleaned
+                        val dir = if (idx > 0) cleaned.substring(0, idx) else ""
+                        dev.termbridge.herdr.herdr.DetectedFile(
+                            remotePath = cleaned,
+                            fileName = name,
+                            shortDir = dir,
+                        )
+                    }
+                val displayFiles = extraFromDownloads + viewer.detectedFiles
+
+                if (displayFiles.isEmpty()) {
                     Text(
                         text = "当前窗口输出中暂未检测到文件路径，可在上方手动输入路径下载。",
                         color = HerdrColors.TextSecondary,
@@ -955,7 +971,7 @@ fun PaneScreen(
                         modifier = Modifier.padding(vertical = 12.dp),
                     )
                 } else {
-                    for (file in viewer.detectedFiles) {
+                    for (file in displayFiles) {
                         val dlState = viewer.downloads[file.remotePath]
                         Surface(
                             color = HerdrColors.Background,

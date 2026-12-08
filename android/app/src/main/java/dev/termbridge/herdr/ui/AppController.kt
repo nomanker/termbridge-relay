@@ -1274,6 +1274,17 @@ class AppController(
                 return false
             }
             val snap = smart.snapshot ?: return false
+            val chatTextForPaths = buildString {
+                for (msg in snap.messages) {
+                    for (b in msg.blocks) {
+                        if (b is dev.termbridge.herdr.herdr.AgentChatBlock.Text) {
+                            append(b.text)
+                            append('\n')
+                        }
+                    }
+                }
+            }
+            val chatDetectedFiles = FilePathDetector.detect(chatTextForPaths)
             _uiState.update { state ->
                 val v = state.paneViewer ?: return@update state
                 if (v.pane.paneId != paneId) return@update state
@@ -1288,6 +1299,7 @@ class AppController(
                     paneViewer = v.copy(
                         chatSnapshot = snap,
                         chatLoading = false,
+                        detectedFiles = if (chatDetectedFiles.isNotEmpty()) chatDetectedFiles else v.detectedFiles,
                         pendingChatMessage = if (observed) null else pending,
                         error = null,
                     )

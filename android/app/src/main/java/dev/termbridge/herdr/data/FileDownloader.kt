@@ -82,8 +82,13 @@ object FileDownloader {
             "${context.packageName}.fileprovider",
             saved.cacheFile,
         )
+        val effectiveMime = if (saved.mime == "application/octet-stream" && isLikelyTextFile(saved.fileName)) {
+            "text/plain"
+        } else {
+            saved.mime
+        }
         val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, saved.mime)
+            setDataAndType(uri, effectiveMime)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
@@ -91,5 +96,14 @@ object FileDownloader {
             context.startActivity(Intent.createChooser(intent, "打开 ${saved.fileName}").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             true
         }.getOrDefault(false)
+    }
+
+    private fun isLikelyTextFile(name: String): Boolean {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return ext in setOf(
+            "kt", "kts", "java", "swift", "ex", "exs", "ts", "tsx", "js", "jsx",
+            "py", "rb", "go", "rs", "c", "cpp", "h", "sh", "zsh", "bash",
+            "md", "txt", "log", "json", "yaml", "yml", "toml", "xml", "csv", "html", "css",
+        )
     }
 }
