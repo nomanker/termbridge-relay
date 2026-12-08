@@ -205,12 +205,37 @@ struct PaneView: View {
             return parts.joined(separator: " · ")
         }()
 
+        let idealMobileCols = min(62, max(44, Int(((UIScreen.main.bounds.width - 28) / (viewer.fontSize * 0.61)).rounded(.down))))
+        let widthPillText: String = {
+            if viewer.mobileWidthUpdating { return "调整中…" }
+            if viewer.mobileWidthActive { return "手机宽 \(viewer.mobileWidthCols ?? idealMobileCols)列" }
+            return "手机宽"
+        }()
+
         return HStack(spacing: 8) {
             Text(modeText)
                 .font(.caption2)
                 .foregroundColor(viewer.mode == .live ? HerdrColors.textSecondary : HerdrColors.accent)
                 .lineLimit(1)
             Spacer()
+            Button {
+                controller.toggleMobileWidth(targetCols: idealMobileCols)
+            } label: {
+                Text(widthPillText)
+                    .font(.system(size: 10.5, weight: viewer.mobileWidthActive ? .semibold : .medium))
+                    .foregroundColor(viewer.mobileWidthActive ? HerdrColors.accent : HerdrColors.textSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2.5)
+                    .background(viewer.mobileWidthActive ? HerdrColors.accent.opacity(0.18) : HerdrColors.surface)
+                    .overlay(
+                        Capsule().stroke(
+                            viewer.mobileWidthActive ? HerdrColors.accent.opacity(0.65) : HerdrColors.border,
+                            lineWidth: 1
+                        )
+                    )
+                    .clipShape(Capsule())
+            }
+            .disabled(viewer.mobileWidthUpdating)
             Button("A-") { controller.adjustFontSize(-1) }
                 .font(.caption.weight(.medium))
                 .foregroundColor(HerdrColors.textSecondary)

@@ -13,6 +13,7 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
   require Logger
 
   alias TermbridgeRelay.Herdr.DownloadStream
+  alias TermbridgeRelay.Herdr.PaneWidthStream
   alias TermbridgeRelay.Herdr.SmartRpcStream
   alias TermbridgeRelay.Herdr.UnixStream
   alias TermbridgeRelay.Herdr.UploadStream
@@ -33,6 +34,7 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
 
   @impl true
   def init(opts) do
+    PaneWidthStream.ensure_table()
     relay_url = Settings.resolve_relay_url(opts)
     secret = Settings.resolve_secret(opts)
     tls_pin = Settings.resolve_tls_pin(opts)
@@ -196,6 +198,9 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
       {:ok, {:stream_open, stream_id, "herdr-smart"}} ->
         open_smart_rpc_stream(client_id, stream_id, state)
 
+      {:ok, {:stream_open, stream_id, "pane-width"}} ->
+        open_pane_width_stream(client_id, stream_id, state)
+
       {:ok, {:stream_open, stream_id, "herdr-client"}} ->
         open_unix_stream(client_id, stream_id, state.herdr_client_socket, state)
 
@@ -298,6 +303,28 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
 
     {:ok, worker_pid} =
       SmartRpcStream.start_link(
+        owner: self(),
+        stream_key: key,
+        herdr_socket: state.herdr_socket
+      )
+
+    ref = Process.monitor(worker_pid)
+    ack = Frame.encode_envelope(client_id, Frame.encode_stream_open_ok(stream_id))
+    RelayClient.send_binary(state.relay_pid, ack)
+
+    %{
+      state
+      | streams: Map.put(state.streams, key, worker_pid),
+        monitors: Map.put(state.monitors, ref, key)
+    }
+  end
+
+  defp open_pane_width_stream(client_id, stream_id, state) do
+    key = {client_id, stream_id}
+    state = close_stream(state, key)
+
+    {:ok, worker_pid} =
+      PaneWidthStream.start_link(
         owner: self(),
         stream_key: key,
         herdr_socket: state.herdr_socket

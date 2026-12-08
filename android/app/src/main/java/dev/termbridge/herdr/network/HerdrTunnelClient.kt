@@ -254,7 +254,11 @@ class HerdrTunnelClient(
      * writes one NDJSON request line + half-close (SHUT_WR), and returns the
      * NDJSON response line.
      */
-    suspend fun requestNdjson(requestLine: String, timeoutMs: Long = 12_000L): String {
+    suspend fun requestNdjson(
+        requestLine: String,
+        timeoutMs: Long = 12_000L,
+        target: String = "herdr",
+    ): String {
         if (closed) throw IllegalStateException("隧道已断开")
         awaitReady(minOf(timeoutMs, 8_000L))
         val ws = webSocket ?: throw IllegalStateException("WebSocket 不可用")
@@ -264,7 +268,7 @@ class HerdrTunnelClient(
         pendingStreams[streamId] = stream
 
         try {
-            val sentOpen = ws.send(Frame.encodeStreamOpen(streamId, "herdr").toByteString())
+            val sentOpen = ws.send(Frame.encodeStreamOpen(streamId, target).toByteString())
             if (!sentOpen) throw IllegalStateException("发送 stream_open 失败")
 
             withTimeout(minOf(timeoutMs, 5_000L)) {

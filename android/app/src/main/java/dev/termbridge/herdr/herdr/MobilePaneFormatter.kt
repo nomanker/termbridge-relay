@@ -28,7 +28,7 @@ object MobilePaneFormatter {
     private val EMPTY_PROMPT_LINE = Regex("""^\s*[>›❯]\s*$""")
     private val SHORTCUT_HINT = Regex("""^\s*\?\s+for shortcuts\b.*$""", RegexOption.IGNORE_CASE)
     private val MODEL_FOOTER = Regex(
-        """^\s*(?:auto\s*·|gpt-[\w.-]+\b|claude[\w.-]*\b|ctx\s+[█▓▒░·]|esc to (?:cancel|interrupt)\b).*$""",
+        """^\s*(?:auto\s*·|gpt-[\w.-]+\b|claude[\w.-]*\b|ctx\s+[█▓▒░·]|esc to (?:cancel|interrupt)\b|press up to edit queued messages\b).*$""",
         RegexOption.IGNORE_CASE,
     )
     private val RUNNING_TASK_LINE = Regex("""^\s*[●○◉⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+\[\d{2}:\d{2}:\d{2}\]\s+.+""")

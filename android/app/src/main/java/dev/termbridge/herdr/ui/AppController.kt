@@ -96,6 +96,10 @@ data class PaneViewerState(
     val wrapLines: Boolean = true,
     val fontSizeSp: Float = 13f,
     val attachments: List<PendingAttachment> = emptyList(),
+    val mobileWidthActive: Boolean = false,
+    val mobileWidthCols: Int? = null,
+    val desktopCols: Int? = null,
+    val mobileWidthUpdating: Boolean = false,
 )
 
 data class AppUiState(
@@ -585,6 +589,7 @@ class AppController(
             )
         }
         startPanePolling(host.hostId, pane.paneId)
+        refreshPaneWidthStatus(host.hostId, pane.paneId)
         if (queued.isNotEmpty()) {
             queued.forEach { encoded ->
                 uploadEncodedImageToCurrentPane(host.hostId, encoded)
@@ -615,6 +620,84 @@ class AppController(
             state.copy(paneViewer = v.copy(compactMobile = !v.compactMobile))
         }
         refreshPaneNow()
+    }
+
+    fun toggleMobileWidth(targetCols: Int) {
+        val viewer = _uiState.value.paneViewer ?: return
+        if (viewer.mobileWidthUpdating) return
+        val hostId = viewer.host.hostId
+        val paneId = viewer.pane.paneId
+        val enableMobile = !viewer.mobileWidthActive
+
+        _uiState.update { state ->
+            val v = state.paneViewer ?: return@update state
+            if (v.pane.paneId != paneId) state
+            else state.copy(paneViewer = v.copy(mobileWidthUpdating = true, error = null))
+        }
+
+        scope.launch(Dispatchers.IO) {
+            try {
+                val rpc = getOrCreateRpc(hostId)
+                val status = if (enableMobile) {
+                    rpc.setPaneWidth(paneId, targetCols.coerceIn(40, 68))
+                } else {
+                    rpc.restorePaneWidth(paneId)
+                }
+                lastPaneEtag = null
+                paneIdleStreak = 0
+                _uiState.update { state ->
+                    val v = state.paneViewer ?: return@update state
+                    if (v.pane.paneId != paneId) state
+                    else state.copy(
+                        paneViewer = v.copy(
+                            mobileWidthActive = status.mobileActive,
+                            mobileWidthCols = status.cols.takeIf { it > 0 },
+                            desktopCols = status.desktopCols.takeIf { it > 0 },
+                            mobileWidthUpdating = false,
+                            error = null,
+                        )
+                    )
+                }
+                // Give the TUI a moment to process SIGWINCH and redraw, then refresh twice.
+                delay(180)
+                refreshPaneNow()
+                delay(420)
+                lastPaneEtag = null
+                refreshPaneNow()
+            } catch (e: Exception) {
+                val rawMsg = e.message ?: "未知错误"
+                val friendly = if (rawMsg.contains("unsupported tunnel target", ignoreCase = true)) {
+                    "Mac 端版本较旧，请先将 Mac 版更新至 v0.10.6+"
+                } else {
+                    "切换手机宽度失败: $rawMsg"
+                }
+                _uiState.update { state ->
+                    val v = state.paneViewer ?: return@update state
+                    if (v.pane.paneId != paneId) state
+                    else state.copy(paneViewer = v.copy(mobileWidthUpdating = false, error = friendly))
+                }
+            }
+        }
+    }
+
+    private fun refreshPaneWidthStatus(hostId: String, paneId: String) {
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val rpc = getOrCreateRpc(hostId)
+                val status = rpc.getPaneWidthStatus(paneId)
+                _uiState.update { state ->
+                    val v = state.paneViewer ?: return@update state
+                    if (v.pane.paneId != paneId) state
+                    else state.copy(
+                        paneViewer = v.copy(
+                            mobileWidthActive = status.mobileActive,
+                            mobileWidthCols = status.cols.takeIf { it > 0 },
+                            desktopCols = status.desktopCols.takeIf { it > 0 },
+                        )
+                    )
+                }
+            }
+        }
     }
 
     fun togglePaneMode() {

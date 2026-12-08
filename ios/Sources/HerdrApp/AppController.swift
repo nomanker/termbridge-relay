@@ -56,6 +56,10 @@ struct PaneViewerState {
     var wrapLines: Bool = true
     var fontSize: CGFloat = 13.0
     var attachments: [PendingAttachment] = []
+    var mobileWidthActive: Bool = false
+    var mobileWidthCols: Int? = nil
+    var desktopCols: Int? = nil
+    var mobileWidthUpdating: Bool = false
 }
 
 @MainActor
@@ -98,7 +102,7 @@ final class AppController: ObservableObject {
     }
 
     static var appVersion: String {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.10.5"
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.10.6"
     }
 
     init() {
@@ -430,6 +434,7 @@ final class AppController: ObservableObject {
         screen = .pane
         paneViewer = PaneViewerState(host: host, pane: pane, historyLines: 200)
         startPanePolling(hostId: host.hostId, paneId: pane.paneId)
+        refreshPaneWidthStatus(hostId: host.hostId, paneId: pane.paneId)
     }
 
     func closePane() {
@@ -444,6 +449,62 @@ final class AppController: ObservableObject {
         paneIdleStreak = 0
         paneViewer?.compactMobile.toggle()
         refreshPaneNow()
+    }
+
+    func toggleMobileWidth(targetCols: Int) {
+        guard let v = paneViewer, !v.mobileWidthUpdating else { return }
+        let hostId = v.host.hostId
+        let paneId = v.pane.paneId
+        let enableMobile = !v.mobileWidthActive
+        paneViewer?.mobileWidthUpdating = true
+        paneViewer?.error = nil
+
+        Task {
+            do {
+                let tunnel = await getOrCreateTunnel(hostId: hostId)
+                let clamped = min(68, max(40, targetCols))
+                let status = enableMobile
+                    ? try await tunnel.setPaneWidth(paneId: paneId, cols: clamped)
+                    : try await tunnel.restorePaneWidth(paneId: paneId)
+                lastPaneEtag = nil
+                paneIdleStreak = 0
+                if var cur = paneViewer, cur.pane.paneId == paneId {
+                    cur.mobileWidthActive = status.mobileActive
+                    cur.mobileWidthCols = status.cols > 0 ? status.cols : nil
+                    cur.desktopCols = status.desktopCols > 0 ? status.desktopCols : nil
+                    cur.mobileWidthUpdating = false
+                    cur.error = nil
+                    paneViewer = cur
+                }
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                refreshPaneNow()
+                try? await Task.sleep(nanoseconds: 420_000_000)
+                refreshPaneNow()
+            } catch {
+                let raw = error.localizedDescription
+                let friendly = raw.lowercased().contains("unsupported tunnel target")
+                    ? "Mac 端版本较旧，请先将 Mac 版更新至 v0.10.6+"
+                    : "切换手机宽度失败: \(raw)"
+                if var cur = paneViewer, cur.pane.paneId == paneId {
+                    cur.mobileWidthUpdating = false
+                    cur.error = friendly
+                    paneViewer = cur
+                }
+            }
+        }
+    }
+
+    private func refreshPaneWidthStatus(hostId: String, paneId: String) {
+        Task {
+            let tunnel = await getOrCreateTunnel(hostId: hostId)
+            if let status = try? await tunnel.getPaneWidthStatus(paneId: paneId),
+               var cur = paneViewer, cur.pane.paneId == paneId {
+                cur.mobileWidthActive = status.mobileActive
+                cur.mobileWidthCols = status.cols > 0 ? status.cols : nil
+                cur.desktopCols = status.desktopCols > 0 ? status.desktopCols : nil
+                paneViewer = cur
+            }
+        }
     }
 
     func toggleWrapLines() {

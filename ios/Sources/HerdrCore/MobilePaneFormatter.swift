@@ -34,7 +34,7 @@ public enum MobilePaneFormatter {
     private static let horizontalRulePattern = #"^[\s┌┐└┘├┤┬┴┼╭╮╰╯]*[─━═╌┄┈\-_=]{8,}[\s┌┐└┘├┤┬┴┼╭╮╰╯]*$"#
     private static let emptyPromptPattern = #"^\s*[>›❯]\s*$"#
     private static let shortcutHintPattern = #"^\s*\?\s+for shortcuts\b.*$"#
-    private static let modelFooterPattern = #"^\s*(?:auto\s*·|gpt-[\w.-]+\b|claude[\w.-]*\b|ctx\s+[█▓▒░·]|esc to (?:cancel|interrupt)\b).*$"#
+    private static let modelFooterPattern = #"^\s*(?:auto\s*·|gpt-[\w.-]+\b|claude[\w.-]*\b|ctx\s+[█▓▒░·]|esc to (?:cancel|interrupt)\b|press up to edit queued messages\b).*$"#
     private static let runningTaskPattern = #"^\s*[●○◉⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+\[\d{2}:\d{2}:\d{2}\]\s+.+"#
 
     public static func format(_ rawAnsi: String) -> MobilePaneDocument {

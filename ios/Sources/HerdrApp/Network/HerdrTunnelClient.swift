@@ -18,6 +18,12 @@ struct SmartPaneReadResult {
     let read: PaneReadResult?
 }
 
+struct PaneWidthStatus {
+    let cols: Int
+    let desktopCols: Int
+    let mobileActive: Bool
+}
+
 enum TunnelError: Error, LocalizedError {
     case closed(String)
     case timeout(String)
@@ -348,6 +354,48 @@ actor HerdrTunnelClient {
         try await ws.send(.data(Frame.encodeStreamHalfClose(streamId: streamId)))
 
         return try await waitForDownloadDone(streamId: streamId)
+    }
+
+    func getPaneWidthStatus(paneId: String) async throws -> PaneWidthStatus {
+        try await callPaneWidth(["action": "status", "pane_id": paneId])
+    }
+
+    func setPaneWidth(paneId: String, cols: Int) async throws -> PaneWidthStatus {
+        try await callPaneWidth(["action": "set", "pane_id": paneId, "cols": cols])
+    }
+
+    func restorePaneWidth(paneId: String) async throws -> PaneWidthStatus {
+        try await callPaneWidth(["action": "restore", "pane_id": paneId])
+    }
+
+    private func callPaneWidth(_ body: [String: Any]) async throws -> PaneWidthStatus {
+        try await awaitReady()
+        guard let ws = wsTask, !closed else { throw TunnelError.closed("隧道已断开") }
+
+        var reqData = try JSONSerialization.data(withJSONObject: body)
+        reqData.append(0x0A)
+
+        let streamId = allocateStreamId()
+        pendingRpcs[streamId] = PendingRpc()
+        defer { pendingRpcs.removeValue(forKey: streamId) }
+
+        try await ws.send(.data(Frame.encodeStreamOpen(streamId: streamId, target: "pane-width")))
+        try await waitForRpcOpen(streamId: streamId)
+        try await ws.send(.data(Frame.encodeStreamData(streamId: streamId, data: reqData)))
+        try await ws.send(.data(Frame.encodeStreamHalfClose(streamId: streamId)))
+
+        let line = try await waitForRpcResponse(streamId: streamId)
+        guard let json = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else {
+            throw TunnelError.remote("调整终端宽度响应无效")
+        }
+        guard (json["ok"] as? Bool) == true else {
+            throw TunnelError.remote((json["error"] as? String) ?? "调整终端宽度失败")
+        }
+        return PaneWidthStatus(
+            cols: (json["cols"] as? NSNumber)?.intValue ?? 0,
+            desktopCols: (json["desktop_cols"] as? NSNumber)?.intValue ?? 0,
+            mobileActive: (json["mobile_active"] as? Bool) ?? false
+        )
     }
 
     // MARK: - Internal RPC Engine

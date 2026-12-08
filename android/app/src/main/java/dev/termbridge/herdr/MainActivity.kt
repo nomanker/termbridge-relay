@@ -136,6 +136,7 @@ class MainActivity : ComponentActivity() {
                                 viewer = viewer,
                                 onBack = { controller.closePane() },
                                 onToggleCompactMobile = { controller.toggleCompactMobile() },
+                                onToggleMobileWidth = { cols -> controller.toggleMobileWidth(cols) },
                                 onToggleMode = { controller.togglePaneMode() },
                                 onLoadMoreHistory = { controller.loadMoreHistory() },
                                 onToggleWrap = { controller.toggleWrapLines() },

@@ -22,6 +22,12 @@ data class SmartPaneReadResult(
     val read: PaneReadResult?,
 )
 
+data class PaneWidthStatus(
+    val cols: Int,
+    val desktopCols: Int,
+    val mobileActive: Boolean,
+)
+
 /**
  * High-level typed client for Herdr's public NDJSON Unix-socket API,
  * tunneled through [HerdrTunnelClient].
@@ -237,6 +243,28 @@ class HerdrRpcClient(
         destFile: File,
         onProgress: (Long, Long) -> Unit = { _, _ -> },
     ): DownloadedFileMeta = tunnel.downloadFile(remotePath, destFile, onProgress = onProgress)
+
+    suspend fun getPaneWidthStatus(paneId: String): PaneWidthStatus =
+        callPaneWidth(JSONObject().put("action", "status").put("pane_id", paneId))
+
+    suspend fun setPaneWidth(paneId: String, cols: Int): PaneWidthStatus =
+        callPaneWidth(JSONObject().put("action", "set").put("pane_id", paneId).put("cols", cols))
+
+    suspend fun restorePaneWidth(paneId: String): PaneWidthStatus =
+        callPaneWidth(JSONObject().put("action", "restore").put("pane_id", paneId))
+
+    private suspend fun callPaneWidth(req: JSONObject): PaneWidthStatus {
+        val raw = tunnel.requestNdjson(req.toString(), timeoutMs = 8_000L, target = "pane-width")
+        val resp = JSONObject(raw)
+        if (!resp.optBoolean("ok", false)) {
+            throw IllegalStateException(resp.optString("error").ifBlank { "调整终端宽度失败" })
+        }
+        return PaneWidthStatus(
+            cols = resp.optInt("cols", 0),
+            desktopCols = resp.optInt("desktop_cols", 0),
+            mobileActive = resp.optBoolean("mobile_active", false),
+        )
+    }
 
     fun close() {
         tunnel.close()

@@ -88,6 +88,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -128,6 +129,7 @@ fun PaneScreen(
     viewer: PaneViewerState,
     onBack: () -> Unit,
     onToggleCompactMobile: () -> Unit,
+    onToggleMobileWidth: (Int) -> Unit,
     onToggleMode: () -> Unit,
     onLoadMoreHistory: () -> Unit,
     onToggleWrap: () -> Unit,
@@ -143,6 +145,10 @@ fun PaneScreen(
     onSendKey: (String) -> Unit,
 ) {
     val context = LocalContext.current
+    val screenWidthDp = LocalConfiguration.current.screenWidthDp
+    val idealMobileCols = ((screenWidthDp - 28f) / (viewer.fontSizeSp * 0.61f))
+        .toInt()
+        .coerceIn(44, 62)
     val inputState = rememberTextFieldState()
     val verticalScroll = rememberScrollState()
     val horizontalScroll = rememberScrollState()
@@ -393,6 +399,38 @@ fun PaneScreen(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            Spacer(modifier = Modifier.width(6.dp))
+            val widthPillText = when {
+                viewer.mobileWidthUpdating -> "调整中…"
+                viewer.mobileWidthActive -> "手机宽 ${viewer.mobileWidthCols ?: idealMobileCols}列"
+                else -> "手机宽"
+            }
+            Surface(
+                color = if (viewer.mobileWidthActive) {
+                    HerdrColors.Accent.copy(alpha = 0.18f)
+                } else {
+                    HerdrColors.Surface
+                },
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(
+                    1.dp,
+                    if (viewer.mobileWidthActive) HerdrColors.Accent.copy(alpha = 0.65f) else HerdrColors.Border,
+                ),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .clickable(enabled = !viewer.mobileWidthUpdating) {
+                        onToggleMobileWidth(idealMobileCols)
+                    },
+            ) {
+                Text(
+                    text = widthPillText,
+                    color = if (viewer.mobileWidthActive) HerdrColors.Accent else HerdrColors.TextSecondary,
+                    fontSize = 10.5.sp,
+                    fontWeight = if (viewer.mobileWidthActive) FontWeight.SemiBold else FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                )
+            }
+            Spacer(modifier = Modifier.width(4.dp))
             Text(
                 text = "A-",
                 color = HerdrColors.TextSecondary,
