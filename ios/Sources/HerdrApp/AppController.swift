@@ -102,7 +102,7 @@ final class AppController: ObservableObject {
     }
 
     static var appVersion: String {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.10.6"
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.10.7"
     }
 
     init() {
@@ -906,7 +906,9 @@ final class AppController: ObservableObject {
     private func fetchPaneOnce(hostId: String, paneId: String, mode: PaneReadMode, lines: Int) async -> Bool {
         do {
             let tunnel = await getOrCreateTunnel(hostId: hostId)
-            let stripAnsi = (mode == .history) || (paneViewer?.compactMobile ?? true)
+            // Keep full ANSI colors in live mode; gzip compresses ANSI codes to ~+0.5 KB
+            // and unchanged screens still hit 51-byte ETag not_modified.
+            let stripAnsi = (mode == .history)
             let smart: SmartPaneReadResult
             if mode == .live {
                 if let recent = try? await tunnel.readPaneSmart(

@@ -1189,8 +1189,9 @@ class AppController(
     private suspend fun fetchPaneOnce(hostId: String, paneId: String, mode: PaneReadMode, lines: Int): Boolean {
         try {
             val rpc = getOrCreateRpc(hostId)
-            val currentViewerBefore = _uiState.value.paneViewer
-            val stripAnsi = mode == PaneReadMode.HISTORY || (currentViewerBefore?.compactMobile != false)
+            // Keep full ANSI colors in live mode; gzip compresses ANSI codes to ~+0.5 KB
+            // and unchanged screens still hit 51-byte ETag not_modified.
+            val stripAnsi = mode == PaneReadMode.HISTORY
             val smart = when (mode) {
                 PaneReadMode.LIVE -> {
                     runCatching {
