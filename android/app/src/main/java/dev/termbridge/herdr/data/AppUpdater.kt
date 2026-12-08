@@ -32,8 +32,11 @@ sealed class AndroidUpdateState {
 }
 
 object AppUpdater {
+    private const val REPO_BASE = "https://github.com/nomanker/termbridge-relay"
+    private const val LATEST_RELEASE_WEB = "$REPO_BASE/releases/latest"
     private const val LATEST_RELEASE_API =
         "https://api.github.com/repos/nomanker/termbridge-relay/releases/latest"
+    private const val APK_ASSET_NAME = "TermBridge-Herdr-android.apk"
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
@@ -41,7 +44,86 @@ object AppUpdater {
         .followRedirects(true)
         .build()
 
+    private val noRedirectClient = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+
     fun checkLatestRelease(): AndroidReleaseInfo? {
+        // Primary path: GitHub web /releases/latest 302 redirect (NOT subject to api.github.com 60/hr IP rate limit!)
+        val webResult = runCatching { checkViaWebRedirect() }
+        if (webResult.isSuccess) {
+            return webResult.getOrThrow()
+        }
+        // Fallback: REST API (with friendlier 403 message if rate-limited)
+        return runCatching { checkViaRestApi() }.getOrElse { apiErr ->
+            throw webResult.exceptionOrNull() ?: apiErr
+        }
+    }
+
+    private fun checkViaWebRedirect(): AndroidReleaseInfo? {
+        val req = Request.Builder()
+            .url(LATEST_RELEASE_WEB)
+            .head()
+            .header("User-Agent", "TermBridgeHerdr-Android/${BuildConfig.VERSION_NAME}")
+            .build()
+
+        val tagName = noRedirectClient.newCall(req).execute().use { resp ->
+            val location = resp.header("Location").orEmpty()
+            extractTagFromReleaseUrl(location)
+        } ?: fetchTagFromWebJson()
+            ?: throw IllegalStateException("未找到有效 Release 标签")
+
+        val remoteVersion = tagName.removePrefix("v").removePrefix("V")
+        if (!isNewerVersion(remote = remoteVersion, current = BuildConfig.VERSION_NAME)) {
+            return null
+        }
+
+        val downloadUrl = "$REPO_BASE/releases/download/$tagName/$APK_ASSET_NAME"
+        val headReq = Request.Builder()
+            .url(downloadUrl)
+            .head()
+            .header("User-Agent", "TermBridgeHerdr-Android/${BuildConfig.VERSION_NAME}")
+            .build()
+
+        val sizeBytes = client.newCall(headReq).execute().use { resp ->
+            if (resp.code == 404) {
+                throw IllegalStateException("Release $tagName 暂未构建完 APK，请 1 分钟后再试")
+            }
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("检查安装包失败 (HTTP ${resp.code})")
+            }
+            resp.header("Content-Length")?.toLongOrNull() ?: -1L
+        }
+
+        return AndroidReleaseInfo(
+            version = remoteVersion,
+            tagName = tagName,
+            downloadUrl = downloadUrl,
+            assetName = APK_ASSET_NAME,
+            sizeBytes = sizeBytes,
+        )
+    }
+
+    private fun fetchTagFromWebJson(): String? {
+        val req = Request.Builder()
+            .url(LATEST_RELEASE_WEB)
+            .header("Accept", "application/json")
+            .header("User-Agent", "TermBridgeHerdr-Android/${BuildConfig.VERSION_NAME}")
+            .build()
+
+        return client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@use null
+            extractTagFromReleaseUrl(resp.request.url.toString())
+                ?: runCatching { JSONObject(resp.body.string()).optString("tag_name").trim() }
+                    .getOrNull()
+                    ?.takeIf { it.isNotEmpty() }
+        }
+    }
+
+    private fun checkViaRestApi(): AndroidReleaseInfo? {
         val req = Request.Builder()
             .url(LATEST_RELEASE_API)
             .header("Accept", "application/vnd.github+json")
@@ -49,6 +131,9 @@ object AppUpdater {
             .build()
 
         client.newCall(req).execute().use { resp ->
+            if (resp.code == 403) {
+                throw IllegalStateException("GitHub API 限流 (HTTP 403)，请稍后重试或切换网络节点")
+            }
             if (!resp.isSuccessful) {
                 throw IllegalStateException("GitHub 接口返回 HTTP ${resp.code}")
             }
@@ -69,7 +154,7 @@ object AppUpdater {
             for (i in 0 until assets.length()) {
                 val item = assets.optJSONObject(i) ?: continue
                 val name = item.optString("name")
-                if (name == "TermBridge-Herdr-android.apk") {
+                if (name == APK_ASSET_NAME) {
                     chosen = item
                     break
                 }
@@ -91,6 +176,17 @@ object AppUpdater {
                 sizeBytes = asset.optLong("size", -1L),
             )
         }
+    }
+
+    internal fun extractTagFromReleaseUrl(url: String): String? {
+        val marker = "/releases/tag/"
+        val idx = url.indexOf(marker)
+        if (idx < 0) return null
+        val tail = url.substring(idx + marker.length)
+            .substringBefore('?')
+            .substringBefore('#')
+            .trim('/')
+        return tail.takeIf { it.isNotEmpty() }
     }
 
     fun downloadApk(

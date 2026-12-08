@@ -62,4 +62,20 @@ class EndpointResolverTest {
         assertEquals("my-room-secret", parsed.secret)
         assertEquals("a".repeat(64), parsed.tlsPin)
     }
+
+    @Test
+    fun extractsReleaseTagFromGitHubRedirectUrl() {
+        assertEquals(
+            "v0.10.1",
+            dev.termbridge.herdr.data.AppUpdater.extractTagFromReleaseUrl(
+                "https://github.com/nomanker/termbridge-relay/releases/tag/v0.10.1"
+            ),
+        )
+        assertEquals(
+            "v0.10.1",
+            dev.termbridge.herdr.data.AppUpdater.extractTagFromReleaseUrl(
+                "https://github.com/nomanker/termbridge-relay/releases/tag/v0.10.1?foo=1"
+            ),
+        )
+    }
 }

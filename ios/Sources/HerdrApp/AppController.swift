@@ -95,7 +95,7 @@ final class AppController: ObservableObject {
     }
 
     static var appVersion: String {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.10.0"
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.10.1"
     }
 
     init() {
@@ -580,20 +580,32 @@ final class AppController: ObservableObject {
 
     func checkGitHubRelease(silent: Bool) {
         Task {
-            guard let url = URL(string: "https://api.github.com/repos/nomanker/termbridge-relay/releases/latest") else { return }
+            // Use github.com/releases/latest JSON (avoids api.github.com 60/hr shared-IP 403 rate limit)
+            guard let url = URL(string: "https://github.com/nomanker/termbridge-relay/releases/latest") else { return }
             var req = URLRequest(url: url)
-            req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
             req.setValue("TermBridgeHerdr-iOS/\(Self.appVersion)", forHTTPHeaderField: "User-Agent")
             req.timeoutInterval = 12
             do {
                 let (data, resp) = try await URLSession.shared.data(for: req)
-                guard (resp as? HTTPURLResponse)?.statusCode == 200,
-                      let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let tag = json["tag_name"] as? String else { return }
+                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return }
+                let tag: String?
+                if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let t = json["tag_name"] as? String, !t.isEmpty {
+                    tag = t
+                } else if let finalURL = http.url?.absoluteString,
+                          let range = finalURL.range(of: "/releases/tag/") {
+                    tag = String(finalURL[range.upperBound...])
+                        .components(separatedBy: CharacterSet(charactersIn: "?#/"))
+                        .first
+                } else {
+                    tag = nil
+                }
+                guard let tag, !tag.isEmpty else { return }
                 let remoteVer = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
                 if Self.isNewer(remote: remoteVer, current: Self.appVersion) {
                     latestReleaseTag = tag
-                    latestReleaseURL = (json["html_url"] as? String).flatMap(URL.init(string:))
+                    latestReleaseURL = URL(string: "https://github.com/nomanker/termbridge-relay/releases/tag/\(tag)")
                 } else if !silent {
                     latestReleaseTag = nil
                 }

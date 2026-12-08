@@ -18,6 +18,8 @@ enum UpdateCheckState: Equatable {
 }
 
 enum AppUpdater {
+    private static let repoBase = "https://github.com/nomanker/termbridge-relay"
+    private static let latestReleaseWeb = URL(string: "https://github.com/nomanker/termbridge-relay/releases/latest")!
     private static let latestReleaseAPI = URL(string: "https://api.github.com/repos/nomanker/termbridge-relay/releases/latest")!
 
     static var currentVersion: String {
@@ -34,6 +36,67 @@ enum AppUpdater {
     }
 
     static func checkForUpdates() async throws -> ReleaseUpdateInfo? {
+        // Primary: GitHub web /releases/latest JSON (avoids api.github.com 60/hr IP 403 rate limit)
+        do {
+            return try await checkViaWebLatest()
+        } catch {
+            return try await checkViaRestAPI()
+        }
+    }
+
+    private static func checkViaWebLatest() async throws -> ReleaseUpdateInfo? {
+        var req = URLRequest(url: latestReleaseWeb)
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("TermBridgeHerdr/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 15
+
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw NSError(domain: "AppUpdater", code: (response as? HTTPURLResponse)?.statusCode ?? -1)
+        }
+
+        let tagName: String
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let tag = json["tag_name"] as? String, !tag.isEmpty {
+            tagName = tag
+        } else if let finalURL = http.url?.absoluteString,
+                  let range = finalURL.range(of: "/releases/tag/") {
+            tagName = String(finalURL[range.upperBound...])
+                .components(separatedBy: CharacterSet(charactersIn: "?#/"))
+                .first ?? ""
+        } else {
+            throw NSError(domain: "AppUpdater", code: 1)
+        }
+        guard !tagName.isEmpty else { throw NSError(domain: "AppUpdater", code: 1) }
+
+        let remoteVersion = tagName.hasPrefix("v") ? String(tagName.dropFirst()) : tagName
+        guard isNewerVersion(remote: remoteVersion, current: currentVersion) else {
+            return nil
+        }
+
+        let expectedAsset = "TermBridge-Herdr-macos-\(currentArch).zip"
+        let downloadURL = URL(string: "\(repoBase)/releases/download/\(tagName)/\(expectedAsset)")!
+
+        var headReq = URLRequest(url: downloadURL)
+        headReq.httpMethod = "HEAD"
+        headReq.setValue("TermBridgeHerdr/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        headReq.timeoutInterval = 15
+        let (_, headResp) = try await URLSession.shared.data(for: headReq)
+        guard let headHTTP = headResp as? HTTPURLResponse, (200...299).contains(headHTTP.statusCode) else {
+            throw NSError(domain: "AppUpdater", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Release \(tagName) 中暂未找到 \(expectedAsset)（可能仍在构建中，请稍候 1 分钟再试）"
+            ])
+        }
+
+        return ReleaseUpdateInfo(
+            version: remoteVersion,
+            tagName: tagName,
+            downloadURL: downloadURL,
+            releaseNotesURL: URL(string: "\(repoBase)/releases/tag/\(tagName)")
+        )
+    }
+
+    private static func checkViaRestAPI() async throws -> ReleaseUpdateInfo? {
         var request = URLRequest(url: latestReleaseAPI)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("TermBridgeHerdr/\(currentVersion)", forHTTPHeaderField: "User-Agent")
@@ -42,8 +105,9 @@ enum AppUpdater {
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            let msg = code == 403 ? "GitHub API 限流 (HTTP 403)，请稍后重试" : "GitHub 接口返回 HTTP \(code)"
             throw NSError(domain: "AppUpdater", code: code, userInfo: [
-                NSLocalizedDescriptionKey: "GitHub 接口返回 HTTP \(code)"
+                NSLocalizedDescriptionKey: msg
             ])
         }
 
