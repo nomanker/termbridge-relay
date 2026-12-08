@@ -20,11 +20,14 @@ defmodule TermbridgeRelay.Herdr.UploadClient do
   def cli do
     _ = :io.setopts(:standard_io, encoding: :unicode)
     {:ok, _} = Application.ensure_all_started(:ssl)
+    {:ok, _} = Application.ensure_all_started(:inets)
     {:ok, _} = Application.ensure_all_started(:jason)
     {:ok, _} = Application.ensure_all_started(:msgpax)
 
     opts = [
       relay_url: System.get_env("RELAY_URL") || "",
+      discovery_url: System.get_env("TB_DISCOVERY_URL") || "",
+      discovery_token: System.get_env("TB_DISCOVERY_TOKEN") || "",
       secret: System.get_env("TB_SECRET") || "",
       tls_pin: System.get_env("TB_TLS_PIN") || "",
       host_id: System.get_env("TB_TARGET_HOST") || "",
@@ -51,7 +54,9 @@ defmodule TermbridgeRelay.Herdr.UploadClient do
 
   @spec upload_and_paste(keyword()) :: {:ok, map()} | {:error, String.t()}
   def upload_and_paste(opts) do
-    relay_url = Keyword.fetch!(opts, :relay_url)
+    relay_url = Keyword.get(opts, :relay_url, "")
+    discovery_url = Keyword.get(opts, :discovery_url, "")
+    discovery_token = Keyword.get(opts, :discovery_token, "")
     secret = Keyword.get(opts, :secret, "")
     tls_pin = Keyword.get(opts, :tls_pin, "")
     host_id = Keyword.fetch!(opts, :host_id)
@@ -59,12 +64,14 @@ defmodule TermbridgeRelay.Herdr.UploadClient do
     paste? = Keyword.get(opts, :paste, true)
     timeout_ms = Keyword.get(opts, :timeout_ms, @default_timeout_ms)
 
-    with :ok <- validate_required(relay_url, host_id, file_path),
+    with :ok <- validate_required(relay_url, discovery_url, host_id, file_path),
          {:ok, file_bytes} <- read_file(file_path),
          {:ok, relay_pid} <-
            RelayClient.start_link(
              owner: self(),
              relay_url: relay_url,
+             discovery_url: discovery_url,
+             discovery_token: discovery_token,
              secret: secret,
              tls_pin: tls_pin,
              hello: %{
@@ -100,9 +107,9 @@ defmodule TermbridgeRelay.Herdr.UploadClient do
     end
   end
 
-  defp validate_required(relay_url, host_id, file_path) do
+  defp validate_required(relay_url, discovery_url, host_id, file_path) do
     cond do
-      relay_url == "" -> {:error, "missing relay URL"}
+      relay_url == "" and discovery_url == "" -> {:error, "missing relay URL"}
       host_id == "" -> {:error, "missing target hostId"}
       file_path == "" -> {:error, "missing file path"}
       true -> :ok

@@ -59,6 +59,7 @@ import java.net.URI
 @Composable
 fun WorkspacesScreen(
     state: AppUiState,
+    onSelectProfile: (String) -> Unit,
     onSelectHost: (RemoteHost) -> Unit,
     onRefresh: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -66,9 +67,11 @@ fun WorkspacesScreen(
     onClearSharedImages: () -> Unit,
     onInstallUpdate: () -> Unit,
 ) {
+    val activeUrlForHost = state.discovery.resolvedRelayUrl.ifBlank { state.config.relayUrl }
     val relayDisplay = state.discovery.relayName.ifBlank {
-        runCatching { URI(state.config.relayUrl).host }.getOrNull().orEmpty().ifBlank { "Relay" }
+        runCatching { URI(activeUrlForHost).host }.getOrNull().orEmpty().ifBlank { "Relay" }
     }
+    val profilePrefix = state.config.displayProfileName
     val statusColor = when (state.discovery.connectionState) {
         ConnectionState.CONNECTED -> HerdrColors.Green
         ConnectionState.CONNECTING -> HerdrColors.Amber
@@ -76,10 +79,11 @@ fun WorkspacesScreen(
         ConnectionState.DISCONNECTED -> HerdrColors.TextSecondary
     }
     val statusLabel = when (state.discovery.connectionState) {
-        ConnectionState.CONNECTED -> "已连接 · $relayDisplay"
-        ConnectionState.CONNECTING -> state.discovery.error?.let { "正在重连 ($it)" } ?: "正在连接 $relayDisplay..."
-        ConnectionState.ERROR -> state.discovery.error ?: "连接错误"
-        ConnectionState.DISCONNECTED -> "未连接"
+        ConnectionState.CONNECTED -> "$profilePrefix · $relayDisplay"
+        ConnectionState.CONNECTING -> state.discovery.error?.let { "$profilePrefix · 重连中 ($it)" }
+            ?: if (state.config.usesDynamicDiscovery) "$profilePrefix · 正在解析地址..." else "$profilePrefix · 正在连接..."
+        ConnectionState.ERROR -> "$profilePrefix · ${state.discovery.error ?: "连接错误"}"
+        ConnectionState.DISCONNECTED -> "$profilePrefix · 未连接"
     }
 
     Column(
@@ -140,6 +144,37 @@ fun WorkspacesScreen(
         }
 
         HorizontalDivider(color = HerdrColors.Border)
+
+        if (state.profiles.size > 1) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(HerdrColors.Surface)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                for (profile in state.profiles) {
+                    val selected = profile.id == state.activeProfileId
+                    FilterChip(
+                        selected = selected,
+                        onClick = { onSelectProfile(profile.id) },
+                        label = {
+                            Text(
+                                text = if (profile.usesDynamicDiscovery) "${profile.displayProfileName} · 动态" else profile.displayProfileName,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = HerdrColors.Green.copy(alpha = 0.2f),
+                            selectedLabelColor = HerdrColors.Green,
+                        ),
+                    )
+                }
+            }
+            HorizontalDivider(color = HerdrColors.Border)
+        }
 
         when (val upd = state.updateState) {
             is AndroidUpdateState.Available -> {

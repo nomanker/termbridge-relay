@@ -5,7 +5,12 @@ import dev.termbridge.herdr.data.PairingConfig
 import dev.termbridge.herdr.protocol.Auth
 import dev.termbridge.herdr.protocol.Frame
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -39,7 +44,8 @@ class HerdrTunnelClient(
     val hostId: String,
     private val deviceName: String = "Android Herdr",
 ) {
-    private val httpClient: OkHttpClient = TlsPinning.buildClient(config.relayUrl, config.tlsPin)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile private var httpClient: OkHttpClient? = null
     private val instanceId: String = UUID.randomUUID().toString()
     private val nextStreamId = AtomicInteger(1)
     private val pendingStreams = ConcurrentHashMap<Int, PendingRpcStream>()
@@ -158,34 +164,58 @@ class HerdrTunnelClient(
         get() = closed
 
     private fun openSocket() {
-        val reqBuilder = Request.Builder().url(config.relayUrl.trim())
-        if (Auth.isRoomPath(config.relayUrl)) {
-            reqBuilder.header(Auth.ROOM_KEY_HEADER, config.secret.trim())
+        scope.launch {
+            val resolvedUrl = try {
+                EndpointResolver.resolve(config)
+            } catch (e: Exception) {
+                EndpointResolver.invalidate(config.id)
+                failAll(IllegalStateException(e.message ?: "动态地址解析失败", e))
+                return@launch
+            }
+            if (closed) return@launch
+
+            val client = try {
+                TlsPinning.buildClient(resolvedUrl, config.tlsPin)
+            } catch (e: Exception) {
+                failAll(IllegalStateException(e.message ?: "TLS 配置错误", e))
+                return@launch
+            }
+            if (closed) {
+                client.dispatcher.executorService.shutdown()
+                return@launch
+            }
+            httpClient = client
+
+            val reqBuilder = Request.Builder().url(resolvedUrl.trim())
+            if (Auth.isRoomPath(resolvedUrl)) {
+                reqBuilder.header(Auth.ROOM_KEY_HEADER, config.secret.trim())
+            }
+
+            val listener = object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                    handleFrame(webSocket, bytes.toByteArray())
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(code, reason)
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    AppDiagnostics.warn("TUNNEL", "closed host=$hostId code=$code reason=$reason")
+                    val msg = if (reason.isNotBlank()) "隧道已关闭 ($code: $reason)" else "隧道已关闭 ($code)"
+                    failAll(IllegalStateException(msg))
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    EndpointResolver.invalidate(config.id)
+                    AppDiagnostics.error("TUNNEL", "failure host=$hostId http=${response?.code}", t)
+                    val msg = response?.let { "HTTP ${it.code}: ${t.message}" } ?: (t.message ?: "隧道连接失败")
+                    failAll(IllegalStateException(msg, t))
+                }
+            }
+
+            webSocket = client.newWebSocket(reqBuilder.build(), listener)
         }
-
-        val listener = object : WebSocketListener() {
-            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                handleFrame(webSocket, bytes.toByteArray())
-            }
-
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                webSocket.close(code, reason)
-            }
-
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                AppDiagnostics.warn("TUNNEL", "closed host=$hostId code=$code reason=$reason")
-                val msg = if (reason.isNotBlank()) "隧道已关闭 ($code: $reason)" else "隧道已关闭 ($code)"
-                failAll(IllegalStateException(msg))
-            }
-
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                AppDiagnostics.error("TUNNEL", "failure host=$hostId http=${response?.code}", t)
-                val msg = response?.let { "HTTP ${it.code}: ${t.message}" } ?: (t.message ?: "隧道连接失败")
-                failAll(IllegalStateException(msg, t))
-            }
-        }
-
-        webSocket = httpClient.newWebSocket(reqBuilder.build(), listener)
     }
 
     suspend fun awaitReady(timeoutMs: Long = 10_000L) {
@@ -349,7 +379,9 @@ class HerdrTunnelClient(
         failAll(IllegalStateException("隧道已主动关闭"))
         webSocket?.close(1000, "client close")
         webSocket = null
-        httpClient.dispatcher.executorService.shutdown()
+        httpClient?.dispatcher?.executorService?.shutdown()
+        httpClient = null
+        scope.cancel()
     }
 
     private fun handleFrame(ws: WebSocket, bytes: ByteArray) {

@@ -5,7 +5,8 @@ struct WorkspacesView: View {
 
     private var relayDisplay: String {
         if !controller.discovery.relayName.isEmpty { return controller.discovery.relayName }
-        return URL(string: controller.config.relayUrl)?.host ?? "Relay"
+        let urlStr = controller.discovery.resolvedRelayUrl.isEmpty ? controller.config.relayUrl : controller.discovery.resolvedRelayUrl
+        return URL(string: urlStr)?.host ?? "Relay"
     }
 
     private var statusColor: Color {
@@ -18,15 +19,16 @@ struct WorkspacesView: View {
     }
 
     private var statusText: String {
+        let prefix = controller.config.displayProfileName
         switch controller.discovery.connectionState {
-        case .connected: return "已连接 · \(relayDisplay)"
+        case .connected: return "\(prefix) · \(relayDisplay)"
         case .connecting:
             if let err = controller.discovery.error, !err.isEmpty {
-                return "正在重连 (\(err))"
+                return "\(prefix) · 重连中 (\(err))"
             }
-            return "正在连接 \(relayDisplay)..."
-        case .error: return controller.discovery.error ?? "连接错误"
-        case .disconnected: return "未连接"
+            return controller.config.usesDynamicDiscovery ? "\(prefix) · 正在解析地址..." : "\(prefix) · 正在连接..."
+        case .error: return "\(prefix) · \(controller.discovery.error ?? "连接错误")"
+        case .disconnected: return "\(prefix) · 未连接"
         }
     }
 
@@ -34,6 +36,11 @@ struct WorkspacesView: View {
         VStack(spacing: 0) {
             headerBar
             Divider().background(HerdrColors.border)
+
+            if controller.profiles.count > 1 {
+                profileStrip
+                Divider().background(HerdrColors.border)
+            }
 
             if let tag = controller.latestReleaseTag, let url = controller.latestReleaseURL {
                 Link(destination: url) {
@@ -94,6 +101,39 @@ struct WorkspacesView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
+        .background(HerdrColors.surface)
+    }
+
+    private var profileStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(controller.profiles) { profile in
+                    let selected = profile.id == controller.activeProfileId
+                    Button {
+                        controller.switchProfile(to: profile.id)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: profile.usesDynamicDiscovery ? "network" : "globe")
+                                .font(.caption2)
+                            Text(profile.usesDynamicDiscovery ? "\(profile.displayProfileName) · 动态" : profile.displayProfileName)
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .foregroundColor(selected ? HerdrColors.green : HerdrColors.textPrimary)
+                        .background(selected ? HerdrColors.green.opacity(0.18) : HerdrColors.surfaceElevated)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(selected ? HerdrColors.green : HerdrColors.border, lineWidth: 1)
+                        )
+                        .cornerRadius(8)
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+        }
         .background(HerdrColors.surface)
     }
 

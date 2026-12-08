@@ -39,7 +39,7 @@ final class PhoneDiagHostClient {
         connected = false
         reconnectTask?.cancel()
         closeSocket()
-        openSocket(config: config, gen: gen, attempt: 0)
+        Task { await openSocket(config: config, gen: gen, attempt: 0) }
     }
 
     func ensureConnectedNow() {
@@ -49,7 +49,7 @@ final class PhoneDiagHostClient {
         let gen = generation
         reconnectTask?.cancel()
         closeSocket()
-        openSocket(config: cfg, gen: gen, attempt: 0)
+        Task { await openSocket(config: cfg, gen: gen, attempt: 0) }
     }
 
     func stop() {
@@ -69,9 +69,25 @@ final class PhoneDiagHostClient {
         session = nil
     }
 
-    private func openSocket(config: PairingConfig, gen: Int, attempt: Int) {
+    private func openSocket(config: PairingConfig, gen: Int, attempt: Int) async {
         guard gen == generation && enabled else { return }
-        guard let req = try? PinnedWebSocketFactory.makeRequest(config: config) else { return }
+        guard let resolvedUrl = try? await EndpointResolver.shared.resolve(config: config, forceRefresh: attempt > 0),
+              gen == generation && enabled,
+              let req = try? PinnedWebSocketFactory.makeRequest(config: config, resolvedUrl: resolvedUrl) else {
+            if gen == generation && enabled {
+                reconnectTask?.cancel()
+                reconnectTask = Task { [weak self] in
+                    let delay = min(15.0, 2.0 * Double(attempt + 1))
+                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run {
+                        guard let self, self.generation == gen, self.enabled, self.activeConfig == config else { return }
+                        Task { await self.openSocket(config: config, gen: gen, attempt: attempt + 1) }
+                    }
+                }
+            }
+            return
+        }
         let delegate = PinnedSessionDelegate(expectedPin: config.normalizedPin)
         let cfg = URLSessionConfiguration.ephemeral
         let urlSession = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
@@ -105,7 +121,7 @@ final class PhoneDiagHostClient {
                     await MainActor.run {
                         guard let self, self.generation == gen, self.enabled, self.activeConfig == config else { return }
                         self.closeSocket()
-                        self.openSocket(config: config, gen: gen, attempt: attempt + 1)
+                        Task { await self.openSocket(config: config, gen: gen, attempt: attempt + 1) }
                     }
                 }
                 return

@@ -56,7 +56,9 @@ enum TerminalLauncher {
         set -euo pipefail
         unset HERDR HERDR_SESSION HERDR_PANE_ID HERDR_WORKSPACE_ID HERDR_TAB_ID HERDR_SOCKET_PATH
         export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-        export RELAY_URL=\(shellQuote(SettingsStore.normalizeMiddle(config.relayURL)))
+        export RELAY_URL=\(shellQuote(config.effectiveRelayTemplate))
+        export TB_DISCOVERY_URL=\(shellQuote(config.discoveryURL.trimmingCharacters(in: .whitespacesAndNewlines)))
+        export TB_DISCOVERY_TOKEN=\(shellQuote(config.discoveryToken.trimmingCharacters(in: .whitespacesAndNewlines)))
         export TB_SECRET=\(shellQuote(config.secret))
         export TB_TLS_PIN=\(shellQuote(config.normalizedPin))
         printf '\\033]0;Herdr · %s\\007' \(shellQuote(targetHostName))

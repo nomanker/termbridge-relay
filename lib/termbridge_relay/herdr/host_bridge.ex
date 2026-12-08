@@ -35,6 +35,8 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
     relay_url = Settings.resolve_relay_url(opts)
     secret = Settings.resolve_secret(opts)
     tls_pin = Settings.resolve_tls_pin(opts)
+    discovery_url = Settings.resolve_discovery_url(opts)
+    discovery_token = Settings.resolve_discovery_token(opts)
     host_id = Settings.resolve_host_id(opts)
     host_name = Settings.resolve_host_name(opts)
     herdr_socket = Settings.resolve_herdr_socket(opts)
@@ -55,6 +57,8 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
     {:ok, relay_pid} =
       RelayClient.start_link(
         relay_url: relay_url,
+        discovery_url: discovery_url,
+        discovery_token: discovery_token,
         secret: secret,
         tls_pin: tls_pin,
         hello: hello,

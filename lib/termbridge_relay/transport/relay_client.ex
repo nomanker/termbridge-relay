@@ -15,6 +15,7 @@ defmodule TermbridgeRelay.Transport.RelayClient do
   require Logger
 
   alias TermbridgeRelay.Protocol.{Auth, Frame}
+  alias TermbridgeRelay.Transport.EndpointResolver
 
   @room_path_regex ~r/\A\/r\/[a-f0-9]{64}\z/i
   @connect_timeout_ms 10_000
@@ -41,7 +42,9 @@ defmodule TermbridgeRelay.Transport.RelayClient do
 
   @impl true
   def init(opts) do
-    relay_url = Keyword.fetch!(opts, :relay_url)
+    relay_url = Keyword.get(opts, :relay_url, "")
+    discovery_url = Keyword.get(opts, :discovery_url)
+    discovery_token = Keyword.get(opts, :discovery_token)
     hello = Keyword.fetch!(opts, :hello)
     owner = Keyword.fetch!(opts, :owner)
     secret = Keyword.get(opts, :secret)
@@ -51,6 +54,9 @@ defmodule TermbridgeRelay.Transport.RelayClient do
 
     state = %{
       relay_url: relay_url,
+      resolved_url: relay_url,
+      discovery_url: discovery_url,
+      discovery_token: discovery_token,
       hello: hello,
       role: hello["role"],
       owner: owner,
@@ -91,30 +97,40 @@ defmodule TermbridgeRelay.Transport.RelayClient do
   def handle_info(:connect, state) do
     state = %{state | reconnect_timer: nil}
 
-    case open_and_upgrade(state) do
-      {:ok, transport, socket, ws, initial_frames} ->
-        state = %{
-          state
-          | transport: transport,
-            socket: socket,
-            ws: ws,
-            phase: :await_challenge
-        }
+    with {:ok, target_url} <-
+           EndpointResolver.resolve(
+             state.relay_url,
+             discovery_url: state.discovery_url,
+             discovery_token: state.discovery_token
+           ),
+         state <- %{state | resolved_url: target_url},
+         {:ok, transport, socket, ws, initial_frames} <- open_and_upgrade(state, target_url) do
+      if is_binary(state.discovery_url) and state.discovery_url != "" do
+        send(state.owner, {:relay_resolved, self(), target_url})
+      end
 
-        case process_frames(initial_frames, state) do
-          {:ok, state} ->
-            case set_active_once(state.transport, state.socket) do
-              :ok -> {:noreply, state}
-              {:error, reason} -> {:noreply, handle_disconnect(state, reason)}
-            end
+      state = %{
+        state
+        | transport: transport,
+          socket: socket,
+          ws: ws,
+          phase: :await_challenge
+      }
 
-          {:disconnect, reason, state} ->
-            {:noreply, handle_disconnect(state, reason)}
-        end
+      case process_frames(initial_frames, state) do
+        {:ok, state} ->
+          case set_active_once(state.transport, state.socket) do
+            :ok -> {:noreply, state}
+            {:error, reason} -> {:noreply, handle_disconnect(state, reason)}
+          end
 
+        {:disconnect, reason, state} ->
+          {:noreply, handle_disconnect(state, reason)}
+      end
+    else
       {:error, reason} ->
-        Logger.warning("[relay_client] connect failed (#{state.relay_url}): #{inspect(reason)}")
-        {:noreply, handle_disconnect(state, reason)}
+        Logger.warning("[relay_client] connect failed (#{state.resolved_url}): #{inspect(reason)}")
+        {:noreply, handle_disconnect(state, reason, true)}
     end
   end
 
@@ -253,8 +269,8 @@ defmodule TermbridgeRelay.Transport.RelayClient do
 
   # --- Connection & TLS ---
 
-  defp open_and_upgrade(state) do
-    uri = URI.parse(state.relay_url)
+  defp open_and_upgrade(state, target_url) do
+    uri = URI.parse(target_url)
     scheme = String.downcase(uri.scheme || "ws")
     host = uri.host || "127.0.0.1"
     port = uri.port || if(scheme == "wss", do: 443, else: 80)
@@ -418,11 +434,11 @@ defmodule TermbridgeRelay.Transport.RelayClient do
     end
   end
 
-  defp handle_disconnect(state, reason) do
+  defp handle_disconnect(state, reason, notify_on_initial_error? \\ false) do
     was_connected = state.phase == :ready or state.socket != nil
     state = disconnect_socket(state, reason)
 
-    if was_connected or not state.reconnect? do
+    if was_connected or notify_on_initial_error? or not state.reconnect? do
       send(state.owner, {:relay_disconnected, self(), reason})
     end
 

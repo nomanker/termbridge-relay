@@ -12,6 +12,7 @@ import dev.termbridge.herdr.data.FileDownloader
 import dev.termbridge.herdr.data.ImageEncoder
 import dev.termbridge.herdr.data.PairingConfig
 import dev.termbridge.herdr.data.PairingStore
+import dev.termbridge.herdr.data.ProfileStoreState
 import dev.termbridge.herdr.data.SavedRemoteFile
 import dev.termbridge.herdr.herdr.AnsiParser
 import dev.termbridge.herdr.herdr.DetectedFile
@@ -22,6 +23,7 @@ import dev.termbridge.herdr.herdr.HerdrSnapshot
 import dev.termbridge.herdr.herdr.MobilePaneDocument
 import dev.termbridge.herdr.herdr.MobilePaneFormatter
 import dev.termbridge.herdr.network.ConnectionState
+import dev.termbridge.herdr.network.EndpointResolver
 import dev.termbridge.herdr.network.HerdrTunnelClient
 import dev.termbridge.herdr.network.PhoneDiagHostClient
 import dev.termbridge.herdr.network.RelayDiscoveryClient
@@ -98,6 +100,8 @@ data class PaneViewerState(
 
 data class AppUiState(
     val screen: Screen = Screen.PAIRING,
+    val profiles: List<PairingConfig> = listOf(PairingConfig()),
+    val activeProfileId: String = "",
     val config: PairingConfig = PairingConfig(),
     val discovery: RelayDiscoveryState = RelayDiscoveryState(),
     val selectedHostId: String? = null,
@@ -150,10 +154,13 @@ class AppController(
                 .put("lastPaneError", s.paneViewer?.error ?: "")
         }
 
-        val saved = store.load()
+        val storeState = store.loadStore()
+        val saved = storeState.activeProfile
         val diagEnabled = AppDiagnostics.isRemoteDiagEnabled(context)
         _uiState.update {
             it.copy(
+                profiles = storeState.profiles,
+                activeProfileId = storeState.activeProfileId,
                 config = saved,
                 screen = if (saved.isValid) Screen.WORKSPACES else Screen.PAIRING,
                 selectedHostId = saved.preferredHostId.ifBlank { null },
@@ -288,27 +295,116 @@ class AppController(
 
     fun applyConfig(newConfig: PairingConfig) {
         val cleaned = newConfig.copy(
+            profileName = newConfig.profileName.trim().ifBlank { "默认" },
             relayUrl = newConfig.relayUrl.trim(),
+            discoveryUrl = newConfig.discoveryUrl.trim(),
+            discoveryToken = newConfig.discoveryToken.trim(),
             secret = newConfig.secret.trim(),
             tlsPin = newConfig.tlsPin.trim().lowercase(),
             preferredHostId = newConfig.preferredHostId.trim(),
         )
-        store.save(cleaned)
-        closeActiveRpc()
+        val currentProfiles = _uiState.value.profiles.toMutableList()
+        val idx = currentProfiles.indexOfFirst { it.id == cleaned.id }
+        if (idx >= 0) {
+            currentProfiles[idx] = cleaned
+        } else {
+            currentProfiles.add(cleaned)
+        }
+        val nextStore = ProfileStoreState(profiles = currentProfiles, activeProfileId = cleaned.id)
+        store.saveStore(nextStore)
+        activateProfileLocked(nextStore, goToWorkspaces = true)
+    }
+
+    fun importPairingConfig(parsed: PairingConfig) {
+        val currentProfiles = _uiState.value.profiles.toMutableList()
+        val active = _uiState.value.config
+        val matchedIdx = when {
+            parsed.profileName.isNotBlank() && parsed.profileName != "默认" ->
+                currentProfiles.indexOfFirst { it.displayProfileName.equals(parsed.profileName, ignoreCase = true) }
+            !active.isValid ->
+                currentProfiles.indexOfFirst { it.id == active.id }
+            else ->
+                currentProfiles.indexOfFirst {
+                    it.relayUrl == parsed.relayUrl && it.discoveryUrl == parsed.discoveryUrl
+                }
+        }
+        val target = if (matchedIdx >= 0) {
+            val existing = currentProfiles[matchedIdx]
+            parsed.copy(
+                id = existing.id,
+                profileName = parsed.profileName.takeIf { it.isNotBlank() && it != "默认" } ?: existing.profileName,
+            )
+        } else {
+            val defaultName = if (parsed.profileName.isBlank() || parsed.profileName == "默认") {
+                if (parsed.usesDynamicDiscovery) "动态中继" else "配置 ${currentProfiles.size + 1}"
+            } else {
+                parsed.profileName
+            }
+            parsed.copy(profileName = defaultName)
+        }
+        applyConfig(target)
+    }
+
+    fun switchProfile(profileId: String) {
+        val current = _uiState.value
+        if (profileId == current.activeProfileId) return
+        val target = current.profiles.firstOrNull { it.id == profileId } ?: return
+        val nextStore = ProfileStoreState(profiles = current.profiles, activeProfileId = target.id)
+        store.saveStore(nextStore)
+        activateProfileLocked(nextStore, goToWorkspaces = target.isValid && current.screen != Screen.PAIRING)
+    }
+
+    fun createNewProfile(defaultName: String = "公司内网") {
+        val current = _uiState.value
+        val fresh = PairingConfig(profileName = defaultName)
+        val nextList = current.profiles + fresh
+        val nextStore = ProfileStoreState(profiles = nextList, activeProfileId = fresh.id)
+        store.saveStore(nextStore)
+        activateProfileLocked(nextStore, goToWorkspaces = false)
+    }
+
+    fun deleteProfile(profileId: String) {
+        val current = _uiState.value
+        if (current.profiles.size <= 1) {
+            disconnectAndReset()
+            return
+        }
+        val idx = current.profiles.indexOfFirst { it.id == profileId }
+        if (idx < 0) return
+        val remaining = current.profiles.filterNot { it.id == profileId }
+        val nextActive = remaining[minOf(idx, remaining.lastIndex)]
+        val nextStore = ProfileStoreState(profiles = remaining, activeProfileId = nextActive.id)
+        store.saveStore(nextStore)
+        activateProfileLocked(nextStore, goToWorkspaces = false)
+    }
+
+    private fun activateProfileLocked(nextStore: ProfileStoreState, goToWorkspaces: Boolean) {
+        val active = nextStore.activeProfile
+        EndpointResolver.invalidateAll()
+        stopSnapshotPolling()
         stopPanePolling()
+        closeActiveRpc()
+        diagHostClient.stop()
+        discoveryClient.disconnect()
+
         _uiState.update {
             it.copy(
-                config = cleaned,
-                screen = Screen.WORKSPACES,
-                selectedHostId = cleaned.preferredHostId.ifBlank { null },
+                profiles = nextStore.profiles,
+                activeProfileId = nextStore.activeProfileId,
+                config = active,
+                screen = if (goToWorkspaces && active.isValid) Screen.WORKSPACES else if (!active.isValid) Screen.PAIRING else it.screen,
+                selectedHostId = active.preferredHostId.ifBlank { null },
                 snapshot = null,
                 snapshotError = null,
+                snapshotLoading = false,
                 paneViewer = null,
             )
         }
-        discoveryClient.connect(cleaned)
-        diagHostClient.configure(cleaned, _uiState.value.remoteDiagEnabled)
-        startSnapshotPolling()
+        if (active.isValid) {
+            discoveryClient.connect(active)
+            diagHostClient.configure(active, _uiState.value.remoteDiagEnabled)
+            startSnapshotPolling()
+        }
     }
 
     fun openPairingScreen() {
@@ -323,14 +419,19 @@ class AppController(
     }
 
     fun disconnectAndReset() {
+        EndpointResolver.invalidateAll()
         store.clear()
         stopSnapshotPolling()
         stopPanePolling()
         closeActiveRpc()
         diagHostClient.stop()
         discoveryClient.disconnect()
+        val fresh = PairingConfig()
         _uiState.value = AppUiState(
             screen = Screen.PAIRING,
+            profiles = listOf(fresh),
+            activeProfileId = fresh.id,
+            config = fresh,
             remoteDiagEnabled = _uiState.value.remoteDiagEnabled,
             diagHostId = diagHostClient.hostId,
         )

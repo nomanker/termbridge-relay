@@ -128,6 +128,8 @@ public final class AppDiagnostics {
     public static func sanitize(_ input: String) -> String {
         var out = input
         out = out.replacingOccurrences(of: #"secret=[^\s&]+"#, with: "secret=[REDACTED]", options: [.regularExpression, .caseInsensitive])
+        out = out.replacingOccurrences(of: #"dtoken=[^\s&]+"#, with: "dtoken=[REDACTED]", options: [.regularExpression, .caseInsensitive])
+        out = out.replacingOccurrences(of: #"Bearer\s+[^\s,;]+"#, with: "Bearer [REDACTED]", options: [.regularExpression, .caseInsensitive])
         out = out.replacingOccurrences(of: #"pin=[a-fA-F0-9]{16,}"#, with: "pin=[REDACTED]", options: [.regularExpression, .caseInsensitive])
         out = out.replacingOccurrences(of: #"tb1_[A-Za-z0-9_-]+"#, with: "tb1_[REDACTED]", options: .regularExpression)
         return out

@@ -19,7 +19,7 @@ defmodule TermbridgeRelay.MixProject do
 
   def application do
     [
-      extra_applications: [:logger, :crypto, :ssl],
+      extra_applications: [:logger, :crypto, :ssl, :inets],
       mod: {TermbridgeRelay.Application, []}
     ]
   end

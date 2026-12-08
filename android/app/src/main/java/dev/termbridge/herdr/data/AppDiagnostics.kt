@@ -146,6 +146,8 @@ object AppDiagnostics {
     internal fun sanitize(input: String): String =
         input
             .replace(Regex("""secret=[^\s&]+""", RegexOption.IGNORE_CASE), "secret=[REDACTED]")
+            .replace(Regex("""dtoken=[^\s&]+""", RegexOption.IGNORE_CASE), "dtoken=[REDACTED]")
+            .replace(Regex("""Bearer\s+[^\s,;]+""", RegexOption.IGNORE_CASE), "Bearer [REDACTED]")
             .replace(Regex("""pin=[a-fA-F0-9]{16,}""", RegexOption.IGNORE_CASE), "pin=[REDACTED]")
             .replace(Regex("""tb1_[A-Za-z0-9_-]+"""), "tb1_[REDACTED]")
 }

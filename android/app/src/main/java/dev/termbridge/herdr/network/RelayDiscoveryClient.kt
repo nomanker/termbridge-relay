@@ -45,6 +45,7 @@ enum class ConnectionState {
 data class RelayDiscoveryState(
     val connectionState: ConnectionState = ConnectionState.DISCONNECTED,
     val relayName: String = "",
+    val resolvedRelayUrl: String = "",
     val hosts: List<RemoteHost> = emptyList(),
     val error: String? = null,
 )
@@ -78,10 +79,15 @@ class RelayDiscoveryClient(
         hasEverConnected = false
         reconnectJob?.cancel()
         closeSocket()
-        AppDiagnostics.info("DISCOVERY", "connecting to ${config.relayUrl}")
+        EndpointResolver.invalidate(config.id)
+        val desc = if (config.usesDynamicDiscovery) "${config.displayProfileName} (dynamic)" else config.relayUrl
+        AppDiagnostics.info("DISCOVERY", "connecting to $desc")
         _state.update {
             it.copy(
                 connectionState = ConnectionState.CONNECTING,
+                relayName = "",
+                resolvedRelayUrl = "",
+                hosts = emptyList(),
                 error = null,
             )
         }
@@ -98,6 +104,9 @@ class RelayDiscoveryClient(
         val currentState = _state.value.connectionState
         if (!force && currentState == ConnectionState.CONNECTED && webSocket != null) return
         AppDiagnostics.info("DISCOVERY", "immediate reconnect ($reason, prev=$currentState, force=$force)")
+        if (force) {
+            EndpointResolver.invalidate(cfg.id)
+        }
         val gen = ++generation
         hasEverConnected = false
         reconnectJob?.cancel()
@@ -129,45 +138,62 @@ class RelayDiscoveryClient(
     }
 
     private fun openSocket(config: PairingConfig, gen: Long, attempt: Int) {
-        if (gen != generation) return
-        val client = try {
-            TlsPinning.buildClient(config.relayUrl, config.tlsPin)
-        } catch (e: Exception) {
-            _state.update {
-                it.copy(connectionState = ConnectionState.ERROR, error = e.message ?: "TLS 配置错误")
+        scope.launch {
+            if (gen != generation) return@launch
+            val resolvedUrl = try {
+                EndpointResolver.resolve(config, forceRefresh = attempt > 0)
+            } catch (e: Exception) {
+                if (gen != generation) return@launch
+                val msg = e.message ?: "动态地址解析失败"
+                handleDisconnect(config, gen, attempt, -1, msg)
+                return@launch
             }
-            return
+            if (gen != generation) return@launch
+            _state.update { it.copy(resolvedRelayUrl = resolvedUrl) }
+
+            val client = try {
+                TlsPinning.buildClient(resolvedUrl, config.tlsPin)
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(connectionState = ConnectionState.ERROR, error = e.message ?: "TLS 配置错误")
+                }
+                return@launch
+            }
+            if (gen != generation) {
+                client.dispatcher.executorService.shutdown()
+                return@launch
+            }
+            httpClient = client
+
+            val reqBuilder = Request.Builder().url(resolvedUrl.trim())
+            if (Auth.isRoomPath(resolvedUrl)) {
+                reqBuilder.header(Auth.ROOM_KEY_HEADER, config.secret.trim())
+            }
+
+            val listener = object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                    if (gen != generation) return
+                    handleFrame(webSocket, config, bytes.toByteArray())
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(code, reason)
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    if (gen != generation) return
+                    handleDisconnect(config, gen, attempt, code, reason)
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    if (gen != generation) return
+                    val detail = response?.let { "HTTP ${it.code}: ${t.message}" } ?: (t.message ?: "连接失败")
+                    handleDisconnect(config, gen, attempt, -1, detail)
+                }
+            }
+
+            webSocket = client.newWebSocket(reqBuilder.build(), listener)
         }
-        httpClient = client
-
-        val reqBuilder = Request.Builder().url(config.relayUrl.trim())
-        if (Auth.isRoomPath(config.relayUrl)) {
-            reqBuilder.header(Auth.ROOM_KEY_HEADER, config.secret.trim())
-        }
-
-        val listener = object : WebSocketListener() {
-            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                if (gen != generation) return
-                handleFrame(webSocket, config, bytes.toByteArray())
-            }
-
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                webSocket.close(code, reason)
-            }
-
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (gen != generation) return
-                handleDisconnect(config, gen, attempt, code, reason)
-            }
-
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (gen != generation) return
-                val detail = response?.let { "HTTP ${it.code}: ${t.message}" } ?: (t.message ?: "连接失败")
-                handleDisconnect(config, gen, attempt, -1, detail)
-            }
-        }
-
-        webSocket = client.newWebSocket(reqBuilder.build(), listener)
     }
 
     private fun handleFrame(ws: WebSocket, config: PairingConfig, bytes: ByteArray) {
@@ -247,6 +273,7 @@ class RelayDiscoveryClient(
     ) {
         val nextAttempt = if (hasEverConnected) 0 else attempt + 1
         hasEverConnected = false
+        EndpointResolver.invalidate(config.id)
         AppDiagnostics.warn("DISCOVERY", "disconnected code=$code reason=$reason nextAttempt=$nextAttempt")
         if (code == 4007) {
             _state.update {

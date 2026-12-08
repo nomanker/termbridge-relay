@@ -24,6 +24,8 @@ defmodule TermbridgeRelay.Herdr.Monitor do
     relay_url = Settings.resolve_relay_url(opts)
     secret = Settings.resolve_secret(opts)
     tls_pin = Settings.resolve_tls_pin(opts)
+    discovery_url = Settings.resolve_discovery_url(opts)
+    discovery_token = Settings.resolve_discovery_token(opts)
     notify = Keyword.get(opts, :notify)
     emit_stdout? = Keyword.get(opts, :emit_stdout, is_nil(notify))
 
@@ -39,6 +41,7 @@ defmodule TermbridgeRelay.Herdr.Monitor do
 
     state = %{
       relay_url: relay_url,
+      resolved_url: relay_url,
       relay_pid: nil,
       notify: notify,
       emit_stdout?: emit_stdout?,
@@ -51,6 +54,8 @@ defmodule TermbridgeRelay.Herdr.Monitor do
     {:ok, relay_pid} =
       RelayClient.start_link(
         relay_url: relay_url,
+        discovery_url: discovery_url,
+        discovery_token: discovery_token,
         secret: secret,
         tls_pin: tls_pin,
         hello: hello,
@@ -63,8 +68,13 @@ defmodule TermbridgeRelay.Herdr.Monitor do
   end
 
   @impl true
+  def handle_info({:relay_resolved, pid, resolved_url}, %{relay_pid: pid} = state) do
+    emit(state, %{"event" => "resolved", "relayUrl" => resolved_url})
+    {:noreply, %{state | resolved_url: resolved_url}}
+  end
+
   def handle_info({:relay_connected, pid}, %{relay_pid: pid} = state) do
-    emit(state, %{"event" => "connected", "relayUrl" => state.relay_url})
+    emit(state, %{"event" => "connected", "relayUrl" => state.resolved_url})
     {:noreply, state}
   end
 
@@ -138,6 +148,11 @@ defmodule TermbridgeRelay.Herdr.Monitor do
   defp format_reason({:relay_error, msg}), do: msg
   defp format_reason({:tls_pin_mismatch, _}), do: "TLS certificate fingerprint mismatch"
   defp format_reason({:http_upgrade_failed, status, body}), do: "HTTP #{status}: #{String.trim(body)}"
+  defp format_reason({:discovery_http_error, status}), do: "动态地址查询失败 (HTTP #{status})"
+  defp format_reason({:discovery_request_failed, r}), do: "无法访问动态地址服务 (#{inspect(r)})"
+  defp format_reason(:discovery_missing_ip), do: "动态地址响应中未找到 IP 或地址"
+  defp format_reason(:discovery_unparseable_response), do: "无法解析动态地址响应"
+  defp format_reason(:invalid_discovery_url), do: "动态地址查询 URL 无效"
   defp format_reason(:secret_required), do: "relay requires a password/secret"
   defp format_reason(other), do: inspect(other)
 end

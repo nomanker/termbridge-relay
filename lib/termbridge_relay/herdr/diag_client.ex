@@ -13,14 +13,24 @@ defmodule TermbridgeRelay.Herdr.DiagClient do
   def cli do
     _ = :io.setopts(:standard_io, encoding: :unicode)
     {:ok, _} = Application.ensure_all_started(:ssl)
+    {:ok, _} = Application.ensure_all_started(:inets)
     {:ok, _} = Application.ensure_all_started(:jason)
     {:ok, _} = Application.ensure_all_started(:msgpax)
 
-    {relay_url, secret, tls_pin} = resolve_connection_from_env_or_macos_defaults()
+    {relay_url, secret, tls_pin, discovery_url, discovery_token} =
+      resolve_connection_from_env_or_macos_defaults()
+
     host_id = System.get_env("TB_DIAG_HOST") || ""
     raw_json? = System.get_env("TB_DIAG_JSON") == "1"
 
-    case fetch(relay_url: relay_url, secret: secret, tls_pin: tls_pin, host_id: host_id) do
+    case fetch(
+           relay_url: relay_url,
+           discovery_url: discovery_url,
+           discovery_token: discovery_token,
+           secret: secret,
+           tls_pin: tls_pin,
+           host_id: host_id
+         ) do
       {:ok, %{host_id: target_id, data: data}} ->
         if raw_json? do
           IO.puts(Jason.encode!(Map.put(data, "host_id", target_id)))
@@ -37,34 +47,44 @@ defmodule TermbridgeRelay.Herdr.DiagClient do
   @spec fetch(keyword()) :: {:ok, %{host_id: String.t(), data: map()}} | {:error, String.t()}
   def fetch(opts) do
     relay_url = Keyword.get(opts, :relay_url, "")
+    discovery_url = Keyword.get(opts, :discovery_url, "")
+    discovery_token = Keyword.get(opts, :discovery_token, "")
     secret = Keyword.get(opts, :secret, "")
     tls_pin = Keyword.get(opts, :tls_pin, "")
     requested_host = Keyword.get(opts, :host_id, "")
     timeout_ms = Keyword.get(opts, :timeout_ms, @default_timeout_ms)
 
-    if relay_url == "" do
+    if relay_url == "" and discovery_url == "" do
       {:error, "missing relay URL (pass --relay or configure TermBridge Herdr.app)"}
     else
-      with {:ok, target_host} <-
-             resolve_diag_host(relay_url, secret, tls_pin, requested_host, timeout_ms),
-           {:ok, data} <-
-             fetch_from_host(relay_url, secret, tls_pin, target_host, timeout_ms) do
+      conn = %{
+        relay_url: relay_url,
+        discovery_url: discovery_url,
+        discovery_token: discovery_token,
+        secret: secret,
+        tls_pin: tls_pin
+      }
+
+      with {:ok, target_host} <- resolve_diag_host(conn, requested_host, timeout_ms),
+           {:ok, data} <- fetch_from_host(conn, target_host, timeout_ms) do
         {:ok, %{host_id: target_host, data: data}}
       end
     end
   end
 
-  defp resolve_diag_host(_relay_url, _secret, _tls_pin, host_id, _timeout_ms)
+  defp resolve_diag_host(_conn, host_id, _timeout_ms)
        when is_binary(host_id) and host_id != "",
        do: {:ok, host_id}
 
-  defp resolve_diag_host(relay_url, secret, tls_pin, "", timeout_ms) do
+  defp resolve_diag_host(conn, "", timeout_ms) do
     with {:ok, pid} <-
            RelayClient.start_link(
              owner: self(),
-             relay_url: relay_url,
-             secret: secret,
-             tls_pin: tls_pin,
+             relay_url: conn.relay_url,
+             discovery_url: conn.discovery_url,
+             discovery_token: conn.discovery_token,
+             secret: conn.secret,
+             tls_pin: conn.tls_pin,
              hello: %{
                "t" => "hello",
                "role" => "client",
@@ -92,13 +112,15 @@ defmodule TermbridgeRelay.Herdr.DiagClient do
     end
   end
 
-  defp fetch_from_host(relay_url, secret, tls_pin, host_id, timeout_ms) do
+  defp fetch_from_host(conn, host_id, timeout_ms) do
     with {:ok, pid} <-
            RelayClient.start_link(
              owner: self(),
-             relay_url: relay_url,
-             secret: secret,
-             tls_pin: tls_pin,
+             relay_url: conn.relay_url,
+             discovery_url: conn.discovery_url,
+             discovery_token: conn.discovery_token,
+             secret: conn.secret,
+             tls_pin: conn.tls_pin,
              hello: %{
                "t" => "hello",
                "role" => "client",
@@ -225,26 +247,59 @@ defmodule TermbridgeRelay.Herdr.DiagClient do
     env_url = System.get_env("RELAY_URL") || ""
     env_secret = System.get_env("TB_SECRET") || ""
     env_pin = System.get_env("TB_TLS_PIN") || ""
+    env_disc = System.get_env("TB_DISCOVERY_URL") || ""
+    env_token = System.get_env("TB_DISCOVERY_TOKEN") || ""
 
-    if env_url != "" do
-      {env_url, env_secret, env_pin}
+    if env_url != "" or env_disc != "" do
+      {env_url, env_secret, env_pin, env_disc, env_token}
     else
       case read_macos_app_defaults() do
         {:ok, cfg} -> cfg
-        :error -> {"", "", ""}
+        :error -> {"", "", "", "", ""}
       end
     end
   end
 
   defp read_macos_app_defaults do
+    read_macos_store_v2() || read_macos_config_v1() || :error
+  end
+
+  defp read_macos_store_v2 do
+    with {:ok, map} <- read_defaults_json("termbridge_herdr_store_v2"),
+         profiles when is_list(profiles) <- map["profiles"],
+         active_id <- map["activeProfileID"],
+         active when is_map(active) <-
+           Enum.find(profiles, &(&1["id"] == active_id)) || List.first(profiles) do
+      {:ok,
+       {
+         active["relayURL"] || "",
+         active["secret"] || "",
+         active["tlsPin"] || "",
+         active["discoveryURL"] || "",
+         active["discoveryToken"] || ""
+       }}
+    else
+      _ -> nil
+    end
+  end
+
+  defp read_macos_config_v1 do
+    with {:ok, map} <- read_defaults_json("termbridge_herdr_config_v1") do
+      {:ok, {map["relayURL"] || "", map["secret"] || "", map["tlsPin"] || "", "", ""}}
+    else
+      _ -> nil
+    end
+  end
+
+  defp read_defaults_json(key) do
     with {hex_out, 0} <-
-           System.cmd("defaults", ["read", "dev.termbridge.herdr-menu", "termbridge_herdr_config_v1"],
+           System.cmd("defaults", ["read", "dev.termbridge.herdr-menu", key],
              stderr_to_stdout: true
            ),
          cleaned <- hex_out |> String.replace(~r/[^0-9a-fA-F]/, ""),
          {:ok, json_bin} <- Base.decode16(cleaned, case: :mixed),
          {:ok, map} <- Jason.decode(json_bin) do
-      {:ok, {map["relayURL"] || "", map["secret"] || "", map["tlsPin"] || ""}}
+      {:ok, map}
     else
       _ -> :error
     end

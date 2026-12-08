@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -21,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material3.AlertDialog
@@ -28,6 +30,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
@@ -39,6 +43,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,9 +58,15 @@ import dev.termbridge.herdr.BuildConfig
 import dev.termbridge.herdr.data.AndroidUpdateState
 import dev.termbridge.herdr.data.AppDiagnostics
 import dev.termbridge.herdr.data.PairingConfig
+import dev.termbridge.herdr.network.EndpointResolver
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun PairingScreen(
+    profiles: List<PairingConfig>,
+    activeProfileId: String,
     initialConfig: PairingConfig,
     canNavigateBack: Boolean,
     updateState: AndroidUpdateState,
@@ -63,6 +74,10 @@ fun PairingScreen(
     diagHostId: String,
     onBack: () -> Unit,
     onScanQr: () -> Unit,
+    onSelectProfile: (String) -> Unit,
+    onAddProfile: () -> Unit,
+    onDeleteProfile: (String) -> Unit,
+    onImportUri: (PairingConfig) -> Unit,
     onConnect: (PairingConfig) -> Unit,
     onDisconnect: () -> Unit,
     onCheckUpdate: () -> Unit,
@@ -70,23 +85,32 @@ fun PairingScreen(
     onInstallUpdate: () -> Unit,
 ) {
     val context = LocalContext.current
-    var relayUrl by remember(initialConfig) { mutableStateOf(initialConfig.relayUrl) }
-    var secret by remember(initialConfig) { mutableStateOf(initialConfig.secret) }
-    var tlsPin by remember(initialConfig) { mutableStateOf(initialConfig.tlsPin) }
-    var preferredHost by remember(initialConfig) { mutableStateOf(initialConfig.preferredHostId) }
+    val scope = rememberCoroutineScope()
+
+    var profileName by remember(initialConfig.id, initialConfig.profileName) { mutableStateOf(initialConfig.profileName) }
+    var dynamicMode by remember(initialConfig.id, initialConfig.discoveryUrl) { mutableStateOf(initialConfig.usesDynamicDiscovery) }
+    var relayUrl by remember(initialConfig.id, initialConfig.relayUrl) {
+        mutableStateOf(initialConfig.relayUrl.ifBlank { if (initialConfig.usesDynamicDiscovery) "wss://{ip}:8001" else "" })
+    }
+    var discoveryUrl by remember(initialConfig.id, initialConfig.discoveryUrl) { mutableStateOf(initialConfig.discoveryUrl) }
+    var discoveryToken by remember(initialConfig.id, initialConfig.discoveryToken) { mutableStateOf(initialConfig.discoveryToken) }
+    var secret by remember(initialConfig.id, initialConfig.secret) { mutableStateOf(initialConfig.secret) }
+    var tlsPin by remember(initialConfig.id, initialConfig.tlsPin) { mutableStateOf(initialConfig.tlsPin) }
+    var preferredHost by remember(initialConfig.id, initialConfig.preferredHostId) { mutableStateOf(initialConfig.preferredHostId) }
+
     var showSecret by remember { mutableStateOf(false) }
+    var showToken by remember { mutableStateOf(false) }
     var showDiagDialog by remember { mutableStateOf(false) }
-    var errorText by remember { mutableStateOf<String?>(null) }
+    var testingDiscovery by remember { mutableStateOf(false) }
+    var discoveryTestMsg by remember(initialConfig.id) { mutableStateOf<String?>(null) }
+    var discoveryTestOk by remember(initialConfig.id) { mutableStateOf(false) }
+    var errorText by remember(initialConfig.id) { mutableStateOf<String?>(null) }
 
     fun importPairingLink(raw: String) {
         try {
             val parsed = PairingConfig.parsePairingUri(raw)
-            relayUrl = parsed.relayUrl
-            secret = parsed.secret
-            tlsPin = parsed.tlsPin
-            preferredHost = parsed.preferredHostId
             errorText = null
-            onConnect(parsed)
+            onImportUri(parsed)
         } catch (e: Exception) {
             errorText = e.message ?: "无法解析配对链接"
         }
@@ -123,10 +147,67 @@ fun PairingScreen(
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = "直连 Mac Herdr 公开 API · 零布局干扰",
+                    text = "多环境中继严格隔离 · 直连 Mac Herdr 公开 API",
                     color = HerdrColors.TextSecondary,
-                    fontSize = 13.sp,
+                    fontSize = 12.5.sp,
                 )
+            }
+        }
+
+        // Profile Switcher Card
+        Card(
+            colors = CardDefaults.cardColors(containerColor = HerdrColors.Surface),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "中继环境配置（外网 / 公司内网隔离）",
+                        color = HerdrColors.TextPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = onAddProfile) {
+                        Icon(
+                            imageVector = Icons.Default.Add,
+                            contentDescription = null,
+                            modifier = Modifier.padding(end = 2.dp),
+                        )
+                        Text("新建", fontSize = 12.5.sp)
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    for (profile in profiles) {
+                        val selected = profile.id == activeProfileId
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onSelectProfile(profile.id) },
+                            label = {
+                                Text(
+                                    text = if (profile.usesDynamicDiscovery) "${profile.displayProfileName} · 动态" else profile.displayProfileName,
+                                    fontSize = 12.5.sp,
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = HerdrColors.Accent.copy(alpha = 0.2f),
+                                selectedLabelColor = HerdrColors.Accent,
+                            ),
+                        )
+                    }
+                }
             }
         }
 
@@ -140,16 +221,16 @@ fun PairingScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
-                    text = "快速配对",
+                    text = "快速配对（自动新增/合并配置，不覆盖已有环境）",
                     color = HerdrColors.TextPrimary,
-                    fontSize = 15.sp,
+                    fontSize = 14.5.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    text = "在 Mac 版 TermBridge Herdr.app 中点击“复制配对链接”或扫码，即可自动填入 Relay 地址、密钥与自签证书指纹。",
+                    text = "在 Mac 版 TermBridge Herdr.app 中点击“复制链接”或“二维码”，支持同时导入固定中继或动态 IP 解析配置。",
                     color = HerdrColors.TextSecondary,
-                    fontSize = 12.5.sp,
-                    lineHeight = 18.sp,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
                 )
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -207,21 +288,145 @@ fun PairingScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
-                    text = "手动配置",
+                    text = "当前配置详情",
                     color = HerdrColors.TextPrimary,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
+
                 OutlinedTextField(
-                    value = relayUrl,
-                    onValueChange = {
-                        relayUrl = it
-                        errorText = null
-                    },
-                    label = { Text("Relay URL (wss://... 或 ws://...)") },
+                    value = profileName,
+                    onValueChange = { profileName = it },
+                    label = { Text("配置名称（如：个人外网 / 公司内网）") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    FilterChip(
+                        selected = !dynamicMode,
+                        onClick = { dynamicMode = false },
+                        label = { Text("固定 Relay 地址") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = HerdrColors.Accent.copy(alpha = 0.2f),
+                            selectedLabelColor = HerdrColors.Accent,
+                        ),
+                    )
+                    FilterChip(
+                        selected = dynamicMode,
+                        onClick = {
+                            dynamicMode = true
+                            if (relayUrl.isBlank()) relayUrl = "wss://{ip}:8001"
+                        },
+                        label = { Text("动态查询 IP") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = HerdrColors.Accent.copy(alpha = 0.2f),
+                            selectedLabelColor = HerdrColors.Accent,
+                        ),
+                    )
+                }
+
+                if (dynamicMode) {
+                    OutlinedTextField(
+                        value = discoveryUrl,
+                        onValueChange = {
+                            discoveryUrl = it
+                            errorText = null
+                            discoveryTestMsg = null
+                        },
+                        label = { Text("IP 查询接口 URL (HTTP GET)") },
+                        placeholder = { Text("https://.../api/v1/resolve/...") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = discoveryToken,
+                        onValueChange = {
+                            discoveryToken = it
+                            errorText = null
+                            discoveryTestMsg = null
+                        },
+                        label = { Text("查询密钥 (Bearer Token，可选)") },
+                        singleLine = true,
+                        visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            TextButton(onClick = { showToken = !showToken }) {
+                                Text(if (showToken) "隐藏" else "显示", fontSize = 12.sp)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = relayUrl,
+                        onValueChange = {
+                            relayUrl = it
+                            errorText = null
+                        },
+                        label = { Text("Relay 地址模板 (支持 {ip}，如 wss://{ip}:8001)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            enabled = !testingDiscovery && discoveryUrl.isNotBlank(),
+                            onClick = {
+                                testingDiscovery = true
+                                discoveryTestMsg = null
+                                val testCfg = PairingConfig(
+                                    id = initialConfig.id,
+                                    profileName = profileName.trim().ifBlank { "默认" },
+                                    relayUrl = relayUrl.trim().ifBlank { "wss://{ip}:8001" },
+                                    discoveryUrl = discoveryUrl.trim(),
+                                    discoveryToken = discoveryToken.trim(),
+                                    secret = secret.trim(),
+                                )
+                                scope.launch {
+                                    val result = withContext(Dispatchers.IO) {
+                                        runCatching { EndpointResolver.resolve(testCfg, forceRefresh = true) }
+                                    }
+                                    testingDiscovery = false
+                                    result.onSuccess { resolved ->
+                                        discoveryTestOk = true
+                                        discoveryTestMsg = "解析成功 -> $resolved"
+                                    }.onFailure { err ->
+                                        discoveryTestOk = false
+                                        discoveryTestMsg = "解析失败: ${err.message ?: "请求异常"}"
+                                    }
+                                }
+                            },
+                        ) {
+                            Text(if (testingDiscovery) "正在测试..." else "测试 IP 解析")
+                        }
+                        if (discoveryTestMsg != null) {
+                            Text(
+                                text = discoveryTestMsg!!,
+                                color = if (discoveryTestOk) HerdrColors.Green else HerdrColors.Red,
+                                fontSize = 12.sp,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                } else {
+                    OutlinedTextField(
+                        value = relayUrl,
+                        onValueChange = {
+                            relayUrl = it
+                            errorText = null
+                        },
+                        label = { Text("Relay URL (wss://... 或 ws://...)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
                 OutlinedTextField(
                     value = secret,
                     onValueChange = {
@@ -252,12 +457,16 @@ fun PairingScreen(
 
                 Button(
                     onClick = {
-                        val cleanedUrl = relayUrl.trim()
+                        val cleanedUrl = relayUrl.trim().ifBlank { if (dynamicMode) "wss://{ip}:8001" else "" }
+                        val cleanedDisc = if (dynamicMode) discoveryUrl.trim() else ""
+                        val cleanedToken = if (dynamicMode) discoveryToken.trim() else ""
                         val cleanedSecret = secret.trim()
                         val cleanedPin = tlsPin.trim().lowercase()
                         when {
+                            dynamicMode && !cleanedDisc.startsWith("http://") && !cleanedDisc.startsWith("https://") ->
+                                errorText = "IP 查询接口 URL 必须以 http:// 或 https:// 开头"
                             !cleanedUrl.startsWith("wss://") && !cleanedUrl.startsWith("ws://") ->
-                                errorText = "Relay URL 必须以 wss:// 或 ws:// 开头"
+                                errorText = "Relay URL / 模板必须以 wss:// 或 ws:// 开头"
                             cleanedSecret.isEmpty() ->
                                 errorText = "请填写 Secret"
                             cleanedPin.isNotEmpty() && !Regex("^[a-f0-9]{64}$").matches(cleanedPin) ->
@@ -266,7 +475,11 @@ fun PairingScreen(
                                 errorText = null
                                 onConnect(
                                     PairingConfig(
+                                        id = initialConfig.id,
+                                        profileName = profileName.trim().ifBlank { "默认" },
                                         relayUrl = cleanedUrl,
+                                        discoveryUrl = cleanedDisc,
+                                        discoveryToken = cleanedToken,
                                         secret = cleanedSecret,
                                         tlsPin = cleanedPin,
                                         preferredHostId = preferredHost.trim(),
@@ -282,13 +495,24 @@ fun PairingScreen(
                     Text("保存并连接", fontWeight = FontWeight.SemiBold)
                 }
 
-                if (initialConfig.isValid) {
-                    TextButton(
-                        onClick = onDisconnect,
-                        colors = ButtonDefaults.textButtonColors(contentColor = HerdrColors.Red),
-                        modifier = Modifier.align(Alignment.End),
-                    ) {
-                        Text("清除配对并断开")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    if (profiles.size > 1) {
+                        TextButton(
+                            onClick = { onDeleteProfile(initialConfig.id) },
+                            colors = ButtonDefaults.textButtonColors(contentColor = HerdrColors.Red),
+                        ) {
+                            Text("删除此配置")
+                        }
+                    } else if (initialConfig.isValid) {
+                        TextButton(
+                            onClick = onDisconnect,
+                            colors = ButtonDefaults.textButtonColors(contentColor = HerdrColors.Red),
+                        ) {
+                            Text("清除配对并断开")
+                        }
                     }
                 }
             }

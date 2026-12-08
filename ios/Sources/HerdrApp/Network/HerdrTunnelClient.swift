@@ -248,9 +248,11 @@ actor HerdrTunnelClient {
         return id
     }
 
-    private func startSocket() {
+    private func startSocket() async {
         do {
-            let req = try PinnedWebSocketFactory.makeRequest(config: config)
+            let resolvedUrl = try await EndpointResolver.shared.resolve(config: config)
+            if closed { return }
+            let req = try PinnedWebSocketFactory.makeRequest(config: config, resolvedUrl: resolvedUrl)
             let delegate = PinnedSessionDelegate(expectedPin: config.normalizedPin)
             let cfg = URLSessionConfiguration.ephemeral
             cfg.waitsForConnectivity = false
@@ -273,6 +275,7 @@ actor HerdrTunnelClient {
                 await self?.receiveLoop(ws: ws)
             }
         } catch {
+            await EndpointResolver.shared.invalidate(profileId: config.id)
             failAll(error)
         }
     }

@@ -52,8 +52,41 @@ final class HerdrCoreTests: XCTestCase {
         XCTAssertEqual(cfg.tlsPin, pin)
         XCTAssertEqual(cfg.preferredHostId, "herdr-mac1")
 
-        let roundTrip = try PairingConfig.parsePairingUri(cfg.toPairingUri())
+        var roundTrip = try PairingConfig.parsePairingUri(cfg.toPairingUri())
+        roundTrip.id = cfg.id
         XCTAssertEqual(cfg, roundTrip)
+    }
+
+    func testDynamicEndpointResolverAndProfileUri() throws {
+        let room = String(repeating: "a", count: 64)
+        XCTAssertEqual(
+            try EndpointResolver.resolveFromBody(#"{"ip":"198.51.100.42","port":8001}"#, template: "wss://{ip}:8001/r/\(room)"),
+            "wss://198.51.100.42:8001/r/\(room)"
+        )
+        XCTAssertEqual(
+            try EndpointResolver.resolveFromBody(#"{"ok":true,"data":{"ip":"203.0.113.9"}}"#, template: "wss://placeholder:8001"),
+            "wss://203.0.113.9:8001"
+        )
+        XCTAssertEqual(
+            try EndpointResolver.resolveFromBody("203.0.113.9\n", template: "ws://{host}:8001"),
+            "ws://203.0.113.9:8001"
+        )
+
+        let orig = PairingConfig(
+            profileName: "公司内网",
+            relayUrl: "wss://{ip}:8001",
+            discoveryUrl: "https://resolver.example.invalid/api/v1/resolve/node-a",
+            discoveryToken: "read_tok_example_123",
+            secret: "room-secret",
+            tlsPin: String(repeating: "b", count: 64)
+        )
+        let parsed = try PairingConfig.parsePairingUri(orig.toPairingUri())
+        XCTAssertTrue(parsed.usesDynamicDiscovery)
+        XCTAssertEqual(parsed.profileName, "公司内网")
+        XCTAssertEqual(parsed.relayUrl, "wss://{ip}:8001")
+        XCTAssertEqual(parsed.discoveryUrl, "https://resolver.example.invalid/api/v1/resolve/node-a")
+        XCTAssertEqual(parsed.discoveryToken, "read_tok_example_123")
+        XCTAssertEqual(parsed.secret, "room-secret")
     }
 
     func testHerdrSnapshotUsesTabLabelAsPrimaryTitle() throws {

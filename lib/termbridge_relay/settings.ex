@@ -72,6 +72,35 @@ defmodule TermbridgeRelay.Settings do
     normalize_pin(raw)
   end
 
+  @spec resolve_discovery_url(keyword()) :: String.t() | nil
+  def resolve_discovery_url(opts \\ []) do
+    cond do
+      Keyword.has_key?(opts, :discovery_url) ->
+        nonempty(opts[:discovery_url])
+
+      is_binary(System.get_env("TB_DISCOVERY_URL")) and System.get_env("TB_DISCOVERY_URL") != "" ->
+        nonempty(System.get_env("TB_DISCOVERY_URL"))
+
+      true ->
+        nonempty(Map.get(load_file(), "discoveryUrl"))
+    end
+  end
+
+  @spec resolve_discovery_token(keyword()) :: String.t() | nil
+  def resolve_discovery_token(opts \\ []) do
+    cond do
+      Keyword.has_key?(opts, :discovery_token) ->
+        nonempty(opts[:discovery_token])
+
+      is_binary(System.get_env("TB_DISCOVERY_TOKEN")) and
+          System.get_env("TB_DISCOVERY_TOKEN") != "" ->
+        nonempty(System.get_env("TB_DISCOVERY_TOKEN"))
+
+      true ->
+        nonempty(Map.get(load_file(), "discoveryToken"))
+    end
+  end
+
   @spec resolve_herdr_socket(keyword()) :: String.t()
   def resolve_herdr_socket(opts \\ []) do
     cond do

@@ -18,6 +18,7 @@ enum ConnectionState: Equatable {
 struct RelayDiscoveryState: Equatable {
     var connectionState: ConnectionState = .disconnected
     var relayName: String = ""
+    var resolvedRelayUrl: String = ""
     var hosts: [RemoteHost] = []
     var error: String? = nil
 }
@@ -52,10 +53,17 @@ final class RelayDiscoveryClient: ObservableObject {
         hasEverConnected = false
         reconnectTask?.cancel()
         closeSocket()
-        AppDiagnostics.shared.info("DISCOVERY", "connecting to \(config.relayUrl)")
+        let desc = config.usesDynamicDiscovery ? "\(config.displayProfileName) (dynamic)" : config.relayUrl
+        AppDiagnostics.shared.info("DISCOVERY", "connecting to \(desc)")
         state.connectionState = .connecting
+        state.relayName = ""
+        state.resolvedRelayUrl = ""
+        state.hosts = []
         state.error = nil
-        openSocket(config: config, gen: gen, attempt: 0)
+        Task {
+            await EndpointResolver.shared.invalidate(profileId: config.id)
+            await openSocket(config: config, gen: gen, attempt: 0)
+        }
     }
 
     func reconnectNowIfNeeded(reason: String, force: Bool = false) {
@@ -69,7 +77,12 @@ final class RelayDiscoveryClient: ObservableObject {
         closeSocket()
         state.connectionState = .connecting
         state.error = nil
-        openSocket(config: cfg, gen: gen, attempt: 0)
+        Task {
+            if force {
+                await EndpointResolver.shared.invalidate(profileId: cfg.id)
+            }
+            await openSocket(config: cfg, gen: gen, attempt: 0)
+        }
     }
 
     func disconnect() {
@@ -92,10 +105,21 @@ final class RelayDiscoveryClient: ObservableObject {
         session = nil
     }
 
-    private func openSocket(config: PairingConfig, gen: Int, attempt: Int) {
+    private func openSocket(config: PairingConfig, gen: Int, attempt: Int) async {
         guard gen == generation else { return }
+        let resolvedUrl: String
         do {
-            let req = try PinnedWebSocketFactory.makeRequest(config: config)
+            resolvedUrl = try await EndpointResolver.shared.resolve(config: config, forceRefresh: attempt > 0)
+        } catch {
+            guard gen == generation else { return }
+            handleDisconnect(config: config, gen: gen, attempt: attempt, code: -1, reason: error.localizedDescription)
+            return
+        }
+        guard gen == generation else { return }
+        state.resolvedRelayUrl = resolvedUrl
+
+        do {
+            let req = try PinnedWebSocketFactory.makeRequest(config: config, resolvedUrl: resolvedUrl)
             let delegate = PinnedSessionDelegate(expectedPin: config.normalizedPin)
             let cfg = URLSessionConfiguration.ephemeral
             cfg.waitsForConnectivity = false
@@ -217,6 +241,7 @@ final class RelayDiscoveryClient: ObservableObject {
     private func handleDisconnect(config: PairingConfig, gen: Int, attempt: Int, code: Int, reason: String) {
         let nextAttempt = hasEverConnected ? 0 : attempt + 1
         hasEverConnected = false
+        Task { await EndpointResolver.shared.invalidate(profileId: config.id) }
         AppDiagnostics.shared.warn("DISCOVERY", "disconnected code=\(code) reason=\(reason)")
 
         if code == 4007 {
@@ -243,7 +268,7 @@ final class RelayDiscoveryClient: ObservableObject {
             await MainActor.run {
                 guard let self, self.generation == gen, self.activeConfig == config else { return }
                 self.closeSocket()
-                self.openSocket(config: config, gen: gen, attempt: nextAttempt)
+                Task { await self.openSocket(config: config, gen: gen, attempt: nextAttempt) }
             }
         }
     }

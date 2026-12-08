@@ -61,6 +61,8 @@ struct PaneViewerState {
 @MainActor
 final class AppController: ObservableObject {
     @Published var screen: AppScreen = .pairing
+    @Published var profiles: [PairingConfig] = [PairingConfig()]
+    @Published var activeProfileId: String = ""
     @Published var config: PairingConfig = PairingConfig()
     @Published var discovery = RelayDiscoveryState()
     @Published var selectedHostId: String? = nil
@@ -93,11 +95,14 @@ final class AppController: ObservableObject {
     }
 
     static var appVersion: String {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.9.0"
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.10.0"
     }
 
     init() {
-        let saved = PairingStore.load()
+        let store = PairingStore.loadStore()
+        let saved = store.activeProfile
+        self.profiles = store.profiles
+        self.activeProfileId = store.activeProfileId
         self.config = saved
         self.screen = saved.isValid ? .workspaces : .pairing
         self.selectedHostId = saved.preferredHostId.isEmpty ? nil : saved.preferredHostId
@@ -139,24 +144,110 @@ final class AppController: ObservableObject {
 
     func applyConfig(_ newConfig: PairingConfig) {
         let cleaned = PairingConfig(
+            id: newConfig.id,
+            profileName: newConfig.profileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "默认" : newConfig.profileName.trimmingCharacters(in: .whitespacesAndNewlines),
             relayUrl: newConfig.relayUrl.trimmingCharacters(in: .whitespacesAndNewlines),
+            discoveryUrl: newConfig.discoveryUrl.trimmingCharacters(in: .whitespacesAndNewlines),
+            discoveryToken: newConfig.discoveryToken.trimmingCharacters(in: .whitespacesAndNewlines),
             secret: newConfig.secret.trimmingCharacters(in: .whitespacesAndNewlines),
             tlsPin: newConfig.normalizedPin,
             preferredHostId: newConfig.preferredHostId.trimmingCharacters(in: .whitespacesAndNewlines)
         )
-        PairingStore.save(cleaned)
-        closeActiveTunnel()
+        var nextProfiles = profiles
+        if let idx = nextProfiles.firstIndex(where: { $0.id == cleaned.id }) {
+            nextProfiles[idx] = cleaned
+        } else {
+            nextProfiles.append(cleaned)
+        }
+        let nextStore = ProfileStoreState(profiles: nextProfiles, activeProfileId: cleaned.id)
+        PairingStore.saveStore(nextStore)
+        activateStore(nextStore, goToWorkspaces: true)
+    }
+
+    func importPairingConfig(_ parsed: PairingConfig) {
+        let matchedIdx: Int? = {
+            if !parsed.profileName.isEmpty && parsed.profileName != "默认",
+               let idx = profiles.firstIndex(where: { $0.displayProfileName.caseInsensitiveCompare(parsed.profileName) == .orderedSame }) {
+                return idx
+            }
+            if !config.isValid {
+                return profiles.firstIndex(where: { $0.id == config.id })
+            }
+            return profiles.firstIndex(where: {
+                $0.relayUrl == parsed.relayUrl && $0.discoveryUrl == parsed.discoveryUrl
+            })
+        }()
+
+        var target = parsed
+        if let idx = matchedIdx {
+            let existing = profiles[idx]
+            target.id = existing.id
+            if parsed.profileName.isEmpty || parsed.profileName == "默认" {
+                target.profileName = existing.profileName
+            }
+        } else if parsed.profileName.isEmpty || parsed.profileName == "默认" {
+            target.profileName = parsed.usesDynamicDiscovery ? "动态中继" : "配置 \(profiles.count + 1)"
+        }
+        applyConfig(target)
+    }
+
+    func switchProfile(to profileId: String) {
+        guard profileId != activeProfileId,
+              let target = profiles.first(where: { $0.id == profileId }) else { return }
+        let nextStore = ProfileStoreState(profiles: profiles, activeProfileId: target.id)
+        PairingStore.saveStore(nextStore)
+        activateStore(nextStore, goToWorkspaces: target.isValid && screen != .pairing)
+    }
+
+    func createNewProfile(defaultName: String = "公司内网") {
+        let fresh = PairingConfig(profileName: defaultName)
+        let nextStore = ProfileStoreState(profiles: profiles + [fresh], activeProfileId: fresh.id)
+        PairingStore.saveStore(nextStore)
+        activateStore(nextStore, goToWorkspaces: false)
+    }
+
+    func deleteProfile(_ profileId: String) {
+        guard profiles.count > 1,
+              let idx = profiles.firstIndex(where: { $0.id == profileId }) else {
+            disconnectAndReset()
+            return
+        }
+        var remaining = profiles
+        remaining.remove(at: idx)
+        let nextActive = remaining[min(idx, remaining.count - 1)]
+        let nextStore = ProfileStoreState(profiles: remaining, activeProfileId: nextActive.id)
+        PairingStore.saveStore(nextStore)
+        activateStore(nextStore, goToWorkspaces: false)
+    }
+
+    private func activateStore(_ nextStore: ProfileStoreState, goToWorkspaces: Bool) {
+        let active = nextStore.activeProfile
+        Task { await EndpointResolver.shared.invalidateAll() }
+        stopSnapshotPolling()
         stopPanePolling()
-        config = cleaned
-        screen = .workspaces
-        selectedHostId = cleaned.preferredHostId.isEmpty ? nil : cleaned.preferredHostId
+        closeActiveTunnel()
+        diagHostClient.stop()
+        discoveryClient.disconnect()
+
+        profiles = nextStore.profiles
+        activeProfileId = nextStore.activeProfileId
+        config = active
+        if goToWorkspaces && active.isValid {
+            screen = .workspaces
+        } else if !active.isValid {
+            screen = .pairing
+        }
+        selectedHostId = active.preferredHostId.isEmpty ? nil : active.preferredHostId
         snapshot = nil
         snapshotError = nil
+        snapshotLoading = false
         paneViewer = nil
 
-        discoveryClient.connect(config: cleaned)
-        diagHostClient.configure(config: cleaned, enabled: remoteDiagEnabled)
-        startSnapshotPolling()
+        if active.isValid {
+            discoveryClient.connect(config: active)
+            diagHostClient.configure(config: active, enabled: remoteDiagEnabled)
+            startSnapshotPolling()
+        }
     }
 
     func openPairing() {
@@ -172,13 +263,17 @@ final class AppController: ObservableObject {
     }
 
     func disconnectAndReset() {
+        Task { await EndpointResolver.shared.invalidateAll() }
         PairingStore.clear()
         stopSnapshotPolling()
         stopPanePolling()
         closeActiveTunnel()
         diagHostClient.stop()
         discoveryClient.disconnect()
-        config = PairingConfig()
+        let fresh = PairingConfig()
+        profiles = [fresh]
+        activeProfileId = fresh.id
+        config = fresh
         selectedHostId = nil
         snapshot = nil
         snapshotError = nil

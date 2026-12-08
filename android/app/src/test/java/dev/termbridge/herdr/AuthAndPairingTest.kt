@@ -37,7 +37,7 @@ class AuthAndPairingTest {
         assertEquals("herdr-mac1", config.preferredHostId)
 
         val roundTrip = PairingConfig.parsePairingUri(config.toPairingUri())
-        assertEquals(config, roundTrip)
+        assertEquals(config.copy(id = roundTrip.id), roundTrip)
     }
 
     @Test(expected = IllegalArgumentException::class)

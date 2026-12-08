@@ -75,6 +75,8 @@ class MainActivity : ComponentActivity() {
                 val uiState by controller.uiState.collectAsState()
                 when (uiState.screen) {
                     Screen.PAIRING -> PairingScreen(
+                        profiles = uiState.profiles,
+                        activeProfileId = uiState.activeProfileId,
                         initialConfig = uiState.config,
                         canNavigateBack = uiState.config.isValid,
                         updateState = uiState.updateState,
@@ -82,6 +84,13 @@ class MainActivity : ComponentActivity() {
                         diagHostId = uiState.diagHostId,
                         onBack = { controller.closePairingScreenIfConfigured() },
                         onScanQr = { launchQrScanner() },
+                        onSelectProfile = { controller.switchProfile(it) },
+                        onAddProfile = {
+                            val name = if (uiState.profiles.size == 1) "公司内网" else "配置 ${uiState.profiles.size + 1}"
+                            controller.createNewProfile(name)
+                        },
+                        onDeleteProfile = { controller.deleteProfile(it) },
+                        onImportUri = { controller.importPairingConfig(it) },
                         onConnect = { controller.applyConfig(it) },
                         onDisconnect = { controller.disconnectAndReset() },
                         onCheckUpdate = { controller.checkForUpdates(silent = false) },
@@ -99,6 +108,7 @@ class MainActivity : ComponentActivity() {
 
                     Screen.WORKSPACES -> WorkspacesScreen(
                         state = uiState,
+                        onSelectProfile = { controller.switchProfile(it) },
                         onSelectHost = { controller.selectHost(it) },
                         onRefresh = { controller.refreshSnapshotNow() },
                         onOpenSettings = { controller.openPairingScreen() },
@@ -262,8 +272,8 @@ class MainActivity : ComponentActivity() {
     private fun handlePairingUri(raw: String) {
         try {
             val parsed = PairingConfig.parsePairingUri(raw)
-            controller.applyConfig(parsed)
-            Toast.makeText(this, "配对成功，正在连接...", Toast.LENGTH_SHORT).show()
+            controller.importPairingConfig(parsed)
+            Toast.makeText(this, "已导入到「${parsed.displayProfileName}」，正在连接...", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
             Toast.makeText(this, e.message ?: "无效的配对二维码", Toast.LENGTH_LONG).show()
         }

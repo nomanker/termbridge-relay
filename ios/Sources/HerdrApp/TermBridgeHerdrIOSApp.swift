@@ -26,7 +26,7 @@ struct TermBridgeHerdrIOSApp: App {
                 if url.scheme?.lowercased() == "termbridge",
                    url.host?.lowercased() == "pair",
                    let parsed = try? PairingConfig.parsePairingUri(url.absoluteString) {
-                    controller.applyConfig(parsed)
+                    controller.importPairingConfig(parsed)
                 }
             }
             .onChange(of: scenePhase) { _, newPhase in

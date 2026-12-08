@@ -39,6 +39,8 @@ defmodule TermbridgeRelay.Herdr.LocalProxy do
     relay_url = Settings.resolve_relay_url(opts)
     secret = Settings.resolve_secret(opts)
     tls_pin = Settings.resolve_tls_pin(opts)
+    discovery_url = Settings.resolve_discovery_url(opts)
+    discovery_token = Settings.resolve_discovery_token(opts)
     target_host_id = Keyword.get(opts, :host_id, "")
     listen_path = Keyword.get(opts, :socket_path) || default_listen_path(target_host_id)
     client_listen_path = derive_client_socket(listen_path)
@@ -64,6 +66,8 @@ defmodule TermbridgeRelay.Herdr.LocalProxy do
       {:ok, relay_pid} =
         RelayClient.start_link(
           relay_url: relay_url,
+          discovery_url: discovery_url,
+          discovery_token: discovery_token,
           secret: secret,
           tls_pin: tls_pin,
           hello: hello,

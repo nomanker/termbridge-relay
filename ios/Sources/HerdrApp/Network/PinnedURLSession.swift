@@ -70,8 +70,8 @@ final class PinnedSessionDelegate: NSObject, URLSessionDelegate, URLSessionWebSo
 }
 
 enum PinnedWebSocketFactory {
-    static func makeRequest(config: PairingConfig) throws -> URLRequest {
-        let trimmed = config.relayUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+    static func makeRequest(config: PairingConfig, resolvedUrl: String? = nil) throws -> URLRequest {
+        let trimmed = (resolvedUrl ?? config.relayUrl).trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed) else {
             throw NSError(domain: "Relay", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效的 Relay 地址"])
         }

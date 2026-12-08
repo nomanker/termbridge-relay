@@ -91,40 +91,55 @@ class PhoneDiagHostClient {
     }
 
     private fun openSocket(config: PairingConfig, gen: Long, attempt: Int) {
-        if (gen != generation || !enabled) return
-        val client = runCatching { TlsPinning.buildClient(config.relayUrl, config.tlsPin) }
-            .getOrNull() ?: return
-        httpClient = client
+        scope.launch {
+            if (gen != generation || !enabled) return@launch
+            val resolvedUrl = runCatching { EndpointResolver.resolve(config, forceRefresh = attempt > 0) }
+                .getOrNull()
+            if (resolvedUrl == null) {
+                if (gen == generation && enabled) {
+                    scheduleReconnect(config, gen, attempt, -1)
+                }
+                return@launch
+            }
+            if (gen != generation || !enabled) return@launch
+            val client = runCatching { TlsPinning.buildClient(resolvedUrl, config.tlsPin) }
+                .getOrNull() ?: return@launch
+            if (gen != generation || !enabled) {
+                client.dispatcher.executorService.shutdown()
+                return@launch
+            }
+            httpClient = client
 
-        val reqBuilder = Request.Builder().url(config.relayUrl.trim())
-        if (Auth.isRoomPath(config.relayUrl)) {
-            reqBuilder.header(Auth.ROOM_KEY_HEADER, config.secret.trim())
+            val reqBuilder = Request.Builder().url(resolvedUrl.trim())
+            if (Auth.isRoomPath(resolvedUrl)) {
+                reqBuilder.header(Auth.ROOM_KEY_HEADER, config.secret.trim())
+            }
+
+            val listener = object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                    if (gen != generation) return
+                    handleFrame(webSocket, config, bytes.toByteArray())
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(code, reason)
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    if (gen != generation) return
+                    connected = false
+                    scheduleReconnect(config, gen, attempt, code)
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    if (gen != generation) return
+                    connected = false
+                    scheduleReconnect(config, gen, attempt, -1)
+                }
+            }
+
+            webSocket = client.newWebSocket(reqBuilder.build(), listener)
         }
-
-        val listener = object : WebSocketListener() {
-            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                if (gen != generation) return
-                handleFrame(webSocket, config, bytes.toByteArray())
-            }
-
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                webSocket.close(code, reason)
-            }
-
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (gen != generation) return
-                connected = false
-                scheduleReconnect(config, gen, attempt, code)
-            }
-
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (gen != generation) return
-                connected = false
-                scheduleReconnect(config, gen, attempt, -1)
-            }
-        }
-
-        webSocket = client.newWebSocket(reqBuilder.build(), listener)
     }
 
     private fun handleFrame(ws: WebSocket, config: PairingConfig, bytes: ByteArray) {

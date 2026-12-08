@@ -17,9 +17,12 @@ enum ConnectionState: Equatable {
 
 @MainActor
 final class RelayRuntime: ObservableObject {
+    @Published var profiles: [RelayConfig]
+    @Published var activeProfileID: String
     @Published var config: RelayConfig
     @Published var connectionState: ConnectionState = .unconfigured
     @Published var relayName: String?
+    @Published var resolvedRelayURL: String?
     @Published var onlineHosts: [OnlineHost] = []
     @Published var localHerdrRunning: Bool = false
     @Published var hostSharingActive: Bool = false
@@ -39,7 +42,10 @@ final class RelayRuntime: ObservableObject {
     private var stdoutBuffer = Data()
 
     init() {
-        self.config = SettingsStore.load()
+        let store = SettingsStore.loadStore()
+        self.profiles = store.profiles
+        self.activeProfileID = store.activeProfileID
+        self.config = store.activeProfile
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
         refreshLocalHerdrStatus()
         startHerdrWatcher()
@@ -76,18 +82,92 @@ final class RelayRuntime: ObservableObject {
             .appendingPathComponent(".config/herdr/herdr.sock").path
     }
 
-    // MARK: - Actions
+    // MARK: - Actions & Multi-Profile Isolation
 
     func saveAndReconnect(_ updated: RelayConfig) {
+        if let idx = profiles.firstIndex(where: { $0.id == updated.id }) {
+            profiles[idx] = updated
+        } else {
+            profiles.append(updated)
+        }
+        activeProfileID = updated.id
         config = updated
-        SettingsStore.save(updated)
+        persistStore()
         lastError = nil
+        resolvedRelayURL = nil
+        relayName = nil
+        activeRemoteHostID = nil
         applyConfig(restartAll: true)
+    }
+
+    func switchProfile(to profileID: String) {
+        guard profileID != activeProfileID,
+              let target = profiles.first(where: { $0.id == profileID }) else { return }
+        activeProfileID = target.id
+        config = target
+        persistStore()
+        lastError = nil
+        resolvedRelayURL = nil
+        relayName = nil
+        activeRemoteHostID = nil
+        onlineHosts = []
+        applyConfig(restartAll: true)
+        showToast("已切换到「\(target.displayProfileName)」")
+    }
+
+    func createNewProfile(named name: String = "公司内网") -> RelayConfig {
+        var fresh = RelayConfig.defaultConfig(profileName: name)
+        fresh.hostID = config.hostID
+        fresh.hostName = config.hostName
+        fresh.preferredTerminal = config.preferredTerminal
+        profiles.append(fresh)
+        activeProfileID = fresh.id
+        config = fresh
+        persistStore()
+        lastError = nil
+        resolvedRelayURL = nil
+        relayName = nil
+        onlineHosts = []
+        applyConfig(restartAll: true)
+        return fresh
+    }
+
+    func deleteProfile(id: String) {
+        guard profiles.count > 1,
+              let idx = profiles.firstIndex(where: { $0.id == id }) else { return }
+        profiles.remove(at: idx)
+        let next = profiles[min(idx, profiles.count - 1)]
+        activeProfileID = next.id
+        config = next
+        persistStore()
+        lastError = nil
+        resolvedRelayURL = nil
+        relayName = nil
+        onlineHosts = []
+        applyConfig(restartAll: true)
+        showToast("已删除配置，当前使用「\(next.displayProfileName)」")
+    }
+
+    func updatePreferredTerminal(_ terminalRaw: String) {
+        var updated = config
+        updated.preferredTerminal = terminalRaw
+        config = updated
+        if let idx = profiles.firstIndex(where: { $0.id == updated.id }) {
+            profiles[idx] = updated
+        }
+        persistStore()
+    }
+
+    private func persistStore() {
+        SettingsStore.saveStore(ProfileStoreState(profiles: profiles, activeProfileID: activeProfileID))
     }
 
     func toggleShareLocalHerdr(_ enabled: Bool) {
         config.shareLocalHerdr = enabled
-        SettingsStore.save(config)
+        if let idx = profiles.firstIndex(where: { $0.id == config.id }) {
+            profiles[idx] = config
+        }
+        persistStore()
         if enabled {
             startHostBridge()
         } else {
@@ -274,14 +354,49 @@ final class RelayRuntime: ObservableObject {
             lastError = "剪贴板中没有有效的 termbridge://pair 配对链接"
             return
         }
-        var updated = config
+
+        // Non-destructive multi-profile merge: update matching profile or add a new one
+        let targetName = parsed.profileName
+        let matchedIdx: Int? = {
+            if let name = targetName,
+               let idx = profiles.firstIndex(where: { $0.displayProfileName.caseInsensitiveCompare(name) == .orderedSame }) {
+                return idx
+            }
+            if !config.isConfigured {
+                return profiles.firstIndex(where: { $0.id == config.id })
+            }
+            if let idx = profiles.firstIndex(where: {
+                $0.relayURL == parsed.relayURL && $0.discoveryURL == parsed.discoveryURL
+            }) {
+                return idx
+            }
+            return nil
+        }()
+
+        var updated: RelayConfig
+        if let idx = matchedIdx {
+            updated = profiles[idx]
+        } else {
+            updated = RelayConfig.defaultConfig(profileName: targetName ?? (parsed.discoveryURL.isEmpty ? "配置 \(profiles.count + 1)" : "动态中继"))
+            updated.hostID = config.hostID
+            updated.hostName = config.hostName
+            updated.preferredTerminal = config.preferredTerminal
+        }
+
+        if let name = targetName {
+            updated.profileName = name
+        }
         updated.relayURL = parsed.relayURL
+        updated.discoveryURL = parsed.discoveryURL
+        updated.discoveryToken = parsed.discoveryToken
         updated.secret = parsed.secret
         if let pin = parsed.tlsPin {
             updated.tlsPin = pin
+        } else {
+            updated.tlsPin = ""
         }
         saveAndReconnect(updated)
-        showToast("已导入配对配置并重新连接")
+        showToast("已导入到「\(updated.displayProfileName)」并重新连接")
     }
 
     func checkForUpdates(silent: Bool = false) {
@@ -488,7 +603,9 @@ final class RelayRuntime: ObservableObject {
         var env = ProcessInfo.processInfo.environment
         env["LANG"] = env["LANG"] ?? "en_US.UTF-8"
         env["LC_ALL"] = env["LC_ALL"] ?? "en_US.UTF-8"
-        env["RELAY_URL"] = SettingsStore.normalizeMiddle(config.relayURL)
+        env["RELAY_URL"] = config.effectiveRelayTemplate
+        env["TB_DISCOVERY_URL"] = config.discoveryURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        env["TB_DISCOVERY_TOKEN"] = config.discoveryToken.trimmingCharacters(in: .whitespacesAndNewlines)
         env["TB_SECRET"] = config.secret
         env["TB_TLS_PIN"] = config.normalizedPin
         env["RELEASE_DISTRIBUTION"] = "none"
@@ -518,7 +635,14 @@ final class RelayRuntime: ObservableObject {
         switch event {
         case "connecting":
             connectionState = .connecting
+        case "resolved":
+            if let url = payload["relayUrl"] as? String, !url.isEmpty {
+                resolvedRelayURL = url
+            }
         case "connected":
+            if let url = payload["relayUrl"] as? String, !url.isEmpty {
+                resolvedRelayURL = url
+            }
             connectionState = .connected
             lastError = nil
         case "disconnected":
