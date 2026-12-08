@@ -10,8 +10,9 @@ on:
       - "rel/**"
       - "mix.exs"
       - "mix.lock"
-  tags:
-    - "v*"
+  release:
+    types:
+      - published
   workflow_dispatch:
 
 concurrency:
