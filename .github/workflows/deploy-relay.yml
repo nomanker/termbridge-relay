@@ -43,18 +43,14 @@ jobs:
           mix deps.get --only prod
           mix compile --warnings-as-errors
           mix release --overwrite
-          mkdir -p dist
-          tar -czf dist/termbridge-relay-linux-x86_64.tar.gz -C _build/prod/rel/termbridge_relay .
-          sha256sum dist/termbridge-relay-linux-x86_64.tar.gz > dist/termbridge-relay-linux-x86_64.tar.gz.sha256
 
-      - name: Deploy to Relay server via SSH
+      - name: Deploy to Relay server via incremental rsync + atomic swap
         env:
           RELAY_SSH_HOST: ${{ secrets.RELAY_SSH_HOST }}
           RELAY_SSH_USER: ${{ secrets.RELAY_SSH_USER }}
           RELAY_SSH_PORT: ${{ secrets.RELAY_SSH_PORT }}
           RELAY_SSH_KEY: ${{ secrets.RELAY_SSH_KEY }}
           RELAY_SSH_KNOWN_HOSTS: ${{ secrets.RELAY_SSH_KNOWN_HOSTS }}
-          DEPLOY_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           if [ -z "$RELAY_SSH_HOST" ] || [ -z "$RELAY_SSH_KEY" ]; then
@@ -70,7 +66,7 @@ jobs:
           printf '%s\n' "$RELAY_SSH_KEY" > "$SSH_DIR/id_ed25519"
           chmod 600 "$SSH_DIR/id_ed25519"
 
-          SSH_OPTS=(-i "$SSH_DIR/id_ed25519" -o IdentitiesOnly=yes -o ConnectTimeout=15)
+          SSH_OPTS=(-i "$SSH_DIR/id_ed25519" -o IdentitiesOnly=yes -o ConnectTimeout=15 -o ServerAliveInterval=15)
           if [ -n "$RELAY_SSH_KNOWN_HOSTS" ]; then
             printf '%s\n' "$RELAY_SSH_KNOWN_HOSTS" > "$SSH_DIR/known_hosts"
             SSH_OPTS+=(-o "UserKnownHostsFile=$SSH_DIR/known_hosts" -o StrictHostKeyChecking=yes)
@@ -78,35 +74,28 @@ jobs:
             SSH_OPTS+=(-o StrictHostKeyChecking=accept-new)
           fi
 
-          REMOTE_TAR="/tmp/termbridge-relay-${DEPLOY_SHA:0:12}.tar.gz"
-          EXPECTED_SHA="$(awk '{print $1}' dist/termbridge-relay-linux-x86_64.tar.gz.sha256)"
-
-          echo "==> Uploading release tarball..."
-          scp "${SSH_OPTS[@]}" -P "$SSH_PORT" \
-            dist/termbridge-relay-linux-x86_64.tar.gz \
-            "${SSH_USER}@${RELAY_SSH_HOST}:${REMOTE_TAR}"
-
-          echo "==> Installing atomically and restarting termbridge-relay.service..."
+          # Prepare staging directory on server seeded from current release for fast delta sync
           ssh "${SSH_OPTS[@]}" -p "$SSH_PORT" "${SSH_USER}@${RELAY_SSH_HOST}" \
-            "EXPECTED_SHA='${EXPECTED_SHA}' REMOTE_TAR='${REMOTE_TAR}' bash -s" <<'REMOTE_SCRIPT'
-          set -euo pipefail
-          trap 'rm -f "$REMOTE_TAR"' EXIT
+            'sudo rm -rf /opt/termbridge-relay.new && sudo mkdir -p /opt/termbridge-relay.new'
 
-          ACTUAL_SHA="$(sha256sum "$REMOTE_TAR" | awk '{print $1}')"
-          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-            echo "ERROR: tarball checksum mismatch" >&2
-            exit 1
-          fi
+          echo "==> Syncing release delta via rsync..."
+          SSH_CMD="ssh -p ${SSH_PORT} ${SSH_OPTS[*]}"
+          rsync -rlptz --delete --checksum --no-owner --no-group --stats \
+            --rsync-path="sudo rsync" \
+            --link-dest=/opt/termbridge-relay \
+            -e "$SSH_CMD" \
+            _build/prod/rel/termbridge_relay/ \
+            "${SSH_USER}@${RELAY_SSH_HOST}:/opt/termbridge-relay.new/"
+
+          echo "==> Swapping release atomically and verifying health..."
+          ssh "${SSH_OPTS[@]}" -p "$SSH_PORT" "${SSH_USER}@${RELAY_SSH_HOST}" 'bash -s' <<'REMOTE_SCRIPT'
+          set -euo pipefail
 
           INSTALL_DIR="/opt/termbridge-relay"
           NEW_DIR="/opt/termbridge-relay.new"
           PREV_DIR="/opt/termbridge-relay.prev"
 
-          sudo rm -rf "$NEW_DIR"
-          sudo mkdir -p "$NEW_DIR"
-          sudo tar -xzf "$REMOTE_TAR" -C "$NEW_DIR"
           sudo chown -R root:root "$NEW_DIR"
-
           sudo rm -rf "$PREV_DIR"
           if [ -d "$INSTALL_DIR" ]; then
             sudo mv "$INSTALL_DIR" "$PREV_DIR"
