@@ -745,6 +745,7 @@ class AppController(
         if (current is RemoteDownloadState.Downloading) return
 
         val hostId = viewer.host.hostId
+        val activeCfg = _uiState.value.config
         _uiState.update { s ->
             val v = s.paneViewer ?: return@update s
             s.copy(
@@ -758,9 +759,11 @@ class AppController(
             var lastErr: Exception? = null
             val tmpFile = java.io.File(context.cacheDir, "dl-${UUID.randomUUID().toString().take(8)}.tmp")
             for (attempt in 0..1) {
+                // Dedicated tunnel prevents 550ms live pane polling from head-of-line blocking
+                // or timing out and closing the shared RPC socket mid-download.
+                val dlTunnel = HerdrTunnelClient(config = activeCfg, hostId = hostId)
                 try {
-                    val rpc = getOrCreateRpc(hostId)
-                    val meta = rpc.downloadFile(cleaned, tmpFile) { received, total ->
+                    val meta = dlTunnel.downloadFile(cleaned, tmpFile, timeoutMs = 180_000L) { received, total ->
                         val p = if (total > 0) (received.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
                         _uiState.update { s ->
                             val v = s.paneViewer ?: return@update s
@@ -784,8 +787,9 @@ class AppController(
                 } catch (e: Exception) {
                     lastErr = e
                     tmpFile.delete()
-                    resetRpcIfBroken(hostId)
-                    if (attempt == 0) delay(400)
+                    if (attempt == 0) delay(500)
+                } finally {
+                    dlTunnel.close()
                 }
             }
             _uiState.update { s ->

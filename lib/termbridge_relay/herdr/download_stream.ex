@@ -216,7 +216,7 @@ defmodule TermbridgeRelay.Herdr.DownloadStream do
     {:stop, :normal, state}
   end
 
-  defp stream_chunks(io, state) do
+  defp stream_chunks(io, state, count \\ 0) do
     case IO.binread(io, @chunk_size) do
       :eof ->
         :ok
@@ -226,7 +226,8 @@ defmodule TermbridgeRelay.Herdr.DownloadStream do
 
       chunk when is_binary(chunk) ->
         send(state.owner, {:unix_data, state.stream_key, chunk})
-        stream_chunks(io, state)
+        if rem(count, 2) == 1, do: Process.sleep(4)
+        stream_chunks(io, state, count + 1)
     end
   end
 

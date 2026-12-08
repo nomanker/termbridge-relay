@@ -95,7 +95,7 @@ final class AppController: ObservableObject {
     }
 
     static var appVersion: String {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.10.2"
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.10.3"
     }
 
     init() {
@@ -631,6 +631,7 @@ final class AppController: ObservableObject {
         if case .downloading = v.downloads[cleaned] { return }
 
         let hostId = v.host.hostId
+        let activeCfg = config
         paneViewer?.downloads[cleaned] = .downloading(nil)
 
         Task {
@@ -640,14 +641,15 @@ final class AppController: ObservableObject {
 
             var lastErr: Error?
             for attempt in 0...1 {
+                let dlTunnel = HerdrTunnelClient(config: activeCfg, hostId: hostId)
                 do {
-                    let tunnel = await getOrCreateTunnel(hostId: hostId)
-                    let meta = try await tunnel.downloadFile(remotePath: cleaned, destURL: tmpURL) { [weak self] rec, tot in
+                    let meta = try await dlTunnel.downloadFile(remotePath: cleaned, destURL: tmpURL) { [weak self] rec, tot in
                         let prog = tot > 0 ? min(1.0, max(0.0, Double(rec) / Double(tot))) : nil
                         Task { @MainActor [weak self] in
                             self?.paneViewer?.downloads[cleaned] = .downloading(prog)
                         }
                     }
+                    await dlTunnel.close()
                     let safeName = meta.name.replacingOccurrences(of: #"[/\\:*?"<>|]"#, with: "_", options: .regularExpression)
                     let finalURL = dir.appendingPathComponent(safeName.isEmpty ? "download.bin" : safeName)
                     try? FileManager.default.removeItem(at: finalURL)
@@ -655,11 +657,11 @@ final class AppController: ObservableObject {
                     paneViewer?.downloads[cleaned] = .done(finalURL, meta.name)
                     return
                 } catch {
+                    await dlTunnel.close()
                     lastErr = error
                     try? FileManager.default.removeItem(at: tmpURL)
-                    closeActiveTunnel()
                     if attempt == 0 {
-                        try? await Task.sleep(nanoseconds: 400_000_000)
+                        try? await Task.sleep(nanoseconds: 500_000_000)
                     }
                 }
             }

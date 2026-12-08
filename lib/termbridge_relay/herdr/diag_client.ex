@@ -292,17 +292,27 @@ defmodule TermbridgeRelay.Herdr.DiagClient do
   end
 
   defp read_defaults_json(key) do
-    with {hex_out, 0} <-
+    with {raw_out, 0} <-
            System.cmd("defaults", ["read", "dev.termbridge.herdr-menu", key],
              stderr_to_stdout: true
            ),
-         cleaned <- hex_out |> String.replace(~r/[^0-9a-fA-F]/, ""),
+         cleaned <- extract_defaults_hex(raw_out),
          {:ok, json_bin} <- Base.decode16(cleaned, case: :mixed),
          {:ok, map} <- Jason.decode(json_bin) do
       {:ok, map}
     else
       _ -> :error
     end
+  end
+
+  defp extract_defaults_hex(raw_out) do
+    hex_part =
+      case Regex.run(~r/bytes\s*=\s*0x([0-9a-fA-F\s]+)/, raw_out) do
+        [_, captured] -> captured
+        _ -> raw_out
+      end
+
+    String.replace(hex_part, ~r/[^0-9a-fA-F]/, "")
   end
 
   defp print_pretty(host_id, data) do
