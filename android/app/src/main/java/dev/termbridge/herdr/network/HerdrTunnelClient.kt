@@ -20,6 +20,7 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -27,11 +28,18 @@ import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.GZIPInputStream
 
 data class DownloadedFileMeta(
     val name: String,
     val size: Long,
     val mime: String,
+)
+
+data class SmartRpcResponse(
+    val notModified: Boolean,
+    val etag: String?,
+    val body: String?,
 )
 
 /**
@@ -49,15 +57,23 @@ class HerdrTunnelClient(
     private val instanceId: String = UUID.randomUUID().toString()
     private val nextStreamId = AtomicInteger(1)
     private val pendingStreams = ConcurrentHashMap<Int, PendingRpcStream>()
+    private val pendingSmartStreams = ConcurrentHashMap<Int, PendingSmartStream>()
     private val pendingDownloads = ConcurrentHashMap<Int, PendingDownloadStream>()
 
     @Volatile private var webSocket: WebSocket? = null
     @Volatile private var closed = false
+    @Volatile private var smartRpcSupported = true
     private val readyDeferred = CompletableDeferred<Unit>()
 
     private class PendingRpcStream(
         val openDeferred: CompletableDeferred<Unit> = CompletableDeferred(),
         val responseDeferred: CompletableDeferred<String> = CompletableDeferred(),
+        val buffer: ByteArrayOutputStream = ByteArrayOutputStream(),
+    )
+
+    private class PendingSmartStream(
+        val openDeferred: CompletableDeferred<Unit> = CompletableDeferred(),
+        val rawDeferred: CompletableDeferred<ByteArray> = CompletableDeferred(),
         val buffer: ByteArrayOutputStream = ByteArrayOutputStream(),
     )
 
@@ -270,6 +286,95 @@ class HerdrTunnelClient(
     }
 
     /**
+     * Bandwidth-saving RPC over `"herdr-smart"`: supports ETag deduplication
+     * (`not_modified: true` = ~48 bytes) and gzip compression (~4-6x smaller).
+     * Automatically falls back to plain `"herdr"` if talking to an older HostBridge.
+     */
+    suspend fun requestSmartNdjson(
+        reqJson: JSONObject,
+        ifNoneMatch: String? = null,
+        timeoutMs: Long = 12_000L,
+    ): SmartRpcResponse {
+        if (!smartRpcSupported) {
+            return SmartRpcResponse(false, null, requestNdjson(reqJson.toString(), timeoutMs))
+        }
+        if (closed) throw IllegalStateException("隧道已断开")
+        awaitReady(minOf(timeoutMs, 8_000L))
+        val ws = webSocket ?: throw IllegalStateException("WebSocket 不可用")
+
+        val streamId = nextStreamId.getAndIncrement()
+        val stream = PendingSmartStream()
+        pendingSmartStreams[streamId] = stream
+
+        try {
+            if (!ws.send(Frame.encodeStreamOpen(streamId, "herdr-smart").toByteString())) {
+                throw IllegalStateException("发送 herdr-smart stream_open 失败")
+            }
+            try {
+                withTimeout(minOf(timeoutMs, 5_000L)) {
+                    stream.openDeferred.await()
+                }
+            } catch (e: Exception) {
+                if (e.message?.contains("unsupported tunnel target", ignoreCase = true) == true) {
+                    smartRpcSupported = false
+                    return SmartRpcResponse(false, null, requestNdjson(reqJson.toString(), timeoutMs))
+                }
+                throw e
+            }
+
+            val envelope = JSONObject()
+                .put("req", reqJson)
+                .put("gzip", true)
+            if (!ifNoneMatch.isNullOrBlank()) {
+                envelope.put("if_none_match", ifNoneMatch)
+            }
+            val payload = (envelope.toString() + "\n").toByteArray(StandardCharsets.UTF_8)
+            if (!ws.send(Frame.encodeStreamData(streamId, payload).toByteString()) ||
+                !ws.send(Frame.encodeStreamHalfClose(streamId).toByteString())
+            ) {
+                throw IllegalStateException("发送 herdr-smart 请求失败")
+            }
+
+            val raw = withTimeout(timeoutMs) { stream.rawDeferred.await() }
+            return decodeSmartResponse(raw)
+        } catch (e: TimeoutCancellationException) {
+            ws.send(Frame.encodeStreamClose(streamId).toByteString())
+            throw IllegalStateException("Herdr RPC 请求超时", e)
+        } finally {
+            pendingSmartStreams.remove(streamId)
+        }
+    }
+
+    private fun decodeSmartResponse(raw: ByteArray): SmartRpcResponse {
+        var nl = -1
+        for (i in raw.indices) {
+            if (raw[i] == '\n'.code.toByte()) {
+                nl = i
+                break
+            }
+        }
+        val headerBytes = if (nl >= 0) raw.copyOfRange(0, nl) else raw
+        val headerStr = String(headerBytes, StandardCharsets.UTF_8).trim()
+        val header = JSONObject(headerStr)
+        val err = header.optString("error", "")
+        if (err.isNotBlank()) {
+            throw IllegalStateException(err)
+        }
+        val etag = header.optString("etag", "").takeIf { it.isNotBlank() }
+        if (header.optBoolean("not_modified", false)) {
+            return SmartRpcResponse(notModified = true, etag = etag, body = null)
+        }
+        val bodyBytes = if (nl >= 0 && nl + 1 < raw.size) raw.copyOfRange(nl + 1, raw.size) else ByteArray(0)
+        val decoded = if (header.optBoolean("gzip", false)) {
+            GZIPInputStream(ByteArrayInputStream(bodyBytes)).use { it.readBytes() }
+        } else {
+            bodyBytes
+        }
+        val text = String(decoded, StandardCharsets.UTF_8).trim()
+        return SmartRpcResponse(notModified = false, etag = etag, body = text)
+    }
+
+    /**
      * Streams a verified image payload over `stream_open("upload")` to the remote
      * Mac HostBridge, returning the NDJSON response line (`{"ok":true,"path":"..."}`).
      */
@@ -390,6 +495,7 @@ class HerdrTunnelClient(
             is Frame.Decoded.Control -> handleControl(ws, decoded.message)
             is Frame.Decoded.StreamOpenOk -> {
                 pendingStreams[decoded.streamId]?.openDeferred?.complete(Unit)
+                pendingSmartStreams[decoded.streamId]?.openDeferred?.complete(Unit)
                 pendingDownloads[decoded.streamId]?.openDeferred?.complete(Unit)
             }
             is Frame.Decoded.StreamError -> {
@@ -398,12 +504,23 @@ class HerdrTunnelClient(
                     s.openDeferred.completeExceptionally(err)
                     s.responseDeferred.completeExceptionally(err)
                 }
+                pendingSmartStreams.remove(decoded.streamId)?.let { s ->
+                    s.openDeferred.completeExceptionally(err)
+                    s.rawDeferred.completeExceptionally(err)
+                }
                 pendingDownloads.remove(decoded.streamId)?.fail(err)
             }
             is Frame.Decoded.StreamData -> {
                 val dl = pendingDownloads[decoded.streamId]
                 if (dl != null) {
                     dl.appendChunk(decoded.data)
+                    return
+                }
+                val smart = pendingSmartStreams[decoded.streamId]
+                if (smart != null) {
+                    synchronized(smart.buffer) {
+                        smart.buffer.write(decoded.data)
+                    }
                     return
                 }
                 val stream = pendingStreams[decoded.streamId] ?: return
@@ -430,6 +547,17 @@ class HerdrTunnelClient(
                 }
                 pendingDownloads[streamId]?.let { dl ->
                     dl.finish()
+                    return
+                }
+                pendingSmartStreams[streamId]?.let { smart ->
+                    val bytes = synchronized(smart.buffer) { smart.buffer.toByteArray() }
+                    if (!smart.rawDeferred.isCompleted) {
+                        if (bytes.isNotEmpty()) {
+                            smart.rawDeferred.complete(bytes)
+                        } else {
+                            smart.rawDeferred.completeExceptionally(IllegalStateException("Herdr 返回空响应"))
+                        }
+                    }
                     return
                 }
                 val stream = pendingStreams[streamId] ?: return
@@ -510,6 +638,12 @@ class HerdrTunnelClient(
         for (stream in entries) {
             stream.openDeferred.completeExceptionally(error)
             stream.responseDeferred.completeExceptionally(error)
+        }
+        val smarts = pendingSmartStreams.values.toList()
+        pendingSmartStreams.clear()
+        for (s in smarts) {
+            s.openDeferred.completeExceptionally(error)
+            s.rawDeferred.completeExceptionally(error)
         }
         val dls = pendingDownloads.values.toList()
         pendingDownloads.clear()

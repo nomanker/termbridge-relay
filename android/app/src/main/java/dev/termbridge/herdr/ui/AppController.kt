@@ -134,6 +134,9 @@ class AppController(
     val uiState: StateFlow<AppUiState> = _uiState.asStateFlow()
 
     @Volatile private var inForeground: Boolean = true
+    @Volatile private var lastSnapshotEtag: String? = null
+    @Volatile private var lastPaneEtag: String? = null
+    @Volatile private var paneIdleStreak: Int = 0
     private var activeRpc: HerdrRpcClient? = null
     private var snapshotPollJob: Job? = null
     private var panePollJob: Job? = null
@@ -440,9 +443,11 @@ class AppController(
     fun selectHost(host: RemoteHost) {
         if (!host.isHerdrTunnel) return
         if (_uiState.value.selectedHostId == host.hostId && _uiState.value.snapshot != null) {
+            lastSnapshotEtag = null
             refreshSnapshotNow()
             return
         }
+        lastSnapshotEtag = null
         closeActiveRpc()
         _uiState.update {
             it.copy(
@@ -564,6 +569,8 @@ class AppController(
     fun openPane(pane: HerdrPane) {
         val host = _uiState.value.selectedHost ?: return
         val queued = _uiState.value.queuedSharedImages
+        lastPaneEtag = null
+        paneIdleStreak = 0
         _uiState.update {
             it.copy(
                 screen = Screen.PANE,
@@ -572,6 +579,7 @@ class AppController(
                     host = host,
                     pane = pane,
                     mode = PaneReadMode.LIVE,
+                    historyLines = 200,
                     loading = true,
                 ),
             )
@@ -600,16 +608,21 @@ class AppController(
     }
 
     fun toggleCompactMobile() {
+        lastPaneEtag = null
+        paneIdleStreak = 0
         _uiState.update { state ->
             val v = state.paneViewer ?: return@update state
             state.copy(paneViewer = v.copy(compactMobile = !v.compactMobile))
         }
+        refreshPaneNow()
     }
 
     fun togglePaneMode() {
         val viewer = _uiState.value.paneViewer ?: return
+        lastPaneEtag = null
+        paneIdleStreak = 0
         val nextMode = if (viewer.mode == PaneReadMode.LIVE) PaneReadMode.HISTORY else PaneReadMode.LIVE
-        val nextLines = if (nextMode == PaneReadMode.HISTORY) maxOf(viewer.historyLines, 800) else 300
+        val nextLines = if (nextMode == PaneReadMode.HISTORY) maxOf(viewer.historyLines, 800) else 200
         _uiState.update {
             it.copy(
                 paneViewer = viewer.copy(
@@ -632,6 +645,7 @@ class AppController(
 
     fun loadMoreHistory() {
         val viewer = _uiState.value.paneViewer ?: return
+        lastPaneEtag = null
         val nextLines = when {
             viewer.historyLines < 800 -> 800
             viewer.historyLines < 1600 -> 1600
@@ -655,6 +669,8 @@ class AppController(
 
     fun refreshPaneNow() {
         val viewer = _uiState.value.paneViewer ?: return
+        lastPaneEtag = null
+        paneIdleStreak = 0
         scope.launch(Dispatchers.IO) {
             fetchPaneOnce(viewer.host.hostId, viewer.pane.paneId, viewer.mode, viewer.historyLines)
         }
@@ -908,6 +924,7 @@ class AppController(
             try {
                 val rpc = getOrCreateRpc(viewer.host.hostId)
                 rpc.sendText(viewer.pane.paneId, finalPayload, pressEnter)
+                paneIdleStreak = 0
                 delay(150)
                 fetchPaneOnce(viewer.host.hostId, viewer.pane.paneId, viewer.mode, viewer.historyLines)
             } catch (e: Exception) {
@@ -932,6 +949,7 @@ class AppController(
             try {
                 val rpc = getOrCreateRpc(viewer.host.hostId)
                 rpc.sendKeys(viewer.pane.paneId, *keys)
+                paneIdleStreak = 0
                 delay(120)
                 fetchPaneOnce(viewer.host.hostId, viewer.pane.paneId, viewer.mode, viewer.historyLines)
             } catch (e: Exception) {
@@ -996,7 +1014,7 @@ class AppController(
         snapshotPollJob?.cancel()
         snapshotPollJob = scope.launch(Dispatchers.IO) {
             while (isActive) {
-                delay(4_000)
+                delay(8_000)
                 val state = _uiState.value
                 if (state.screen == Screen.WORKSPACES &&
                     state.discovery.connectionState == ConnectionState.CONNECTED &&
@@ -1015,11 +1033,23 @@ class AppController(
 
     private fun startPanePolling(hostId: String, paneId: String) {
         panePollJob?.cancel()
+        paneIdleStreak = 0
         panePollJob = scope.launch(Dispatchers.IO) {
             while (isActive) {
-                val lines = _uiState.value.paneViewer?.historyLines ?: 300
-                fetchPaneOnce(hostId, paneId, PaneReadMode.LIVE, lines)
-                delay(550)
+                val lines = _uiState.value.paneViewer?.historyLines ?: 200
+                val changed = fetchPaneOnce(hostId, paneId, PaneReadMode.LIVE, lines)
+                if (changed) {
+                    paneIdleStreak = 0
+                } else {
+                    paneIdleStreak = minOf(paneIdleStreak + 1, 100)
+                }
+                val intervalMs = when {
+                    paneIdleStreak == 0 -> 650L
+                    paneIdleStreak < 5 -> 1_100L
+                    paneIdleStreak < 12 -> 2_000L
+                    else -> 3_000L
+                }
+                delay(intervalMs)
             }
         }
     }
@@ -1031,11 +1061,22 @@ class AppController(
 
     private suspend fun loadSnapshot(hostId: String, showSpinner: Boolean) {
         if (showSpinner) {
+            lastSnapshotEtag = null
             _uiState.update { it.copy(snapshotLoading = true, snapshotError = null) }
         }
         try {
             val rpc = getOrCreateRpc(hostId)
-            val snap = rpc.snapshot()
+            val smart = rpc.snapshotSmart(ifNoneMatch = if (showSpinner) null else lastSnapshotEtag)
+            if (smart.etag != null) {
+                lastSnapshotEtag = smart.etag
+            }
+            if (smart.notModified) {
+                _uiState.update { s ->
+                    if (s.selectedHostId != hostId) s else s.copy(snapshotLoading = false, snapshotError = null)
+                }
+                return
+            }
+            val snap = smart.snapshot ?: return
             _uiState.update { s ->
                 if (s.selectedHostId != hostId) return@update s
                 val updatedViewer = s.paneViewer?.let { v ->
@@ -1062,25 +1103,59 @@ class AppController(
         }
     }
 
-    private suspend fun fetchPaneOnce(hostId: String, paneId: String, mode: PaneReadMode, lines: Int) {
+    private suspend fun fetchPaneOnce(hostId: String, paneId: String, mode: PaneReadMode, lines: Int): Boolean {
         try {
             val rpc = getOrCreateRpc(hostId)
-            val result = when (mode) {
+            val currentViewerBefore = _uiState.value.paneViewer
+            val stripAnsi = mode == PaneReadMode.HISTORY || (currentViewerBefore?.compactMobile != false)
+            val smart = when (mode) {
                 PaneReadMode.LIVE -> {
-                    // Prefer ANSI scrollback (returns 300 lines with colors on normal-screen panes
-                    // like agy/claude/shell); fallback cleanly to visible if needed.
-                    runCatching { rpc.readRecentAnsi(paneId, lines = lines) }
-                        .getOrElse { rpc.readVisible(paneId) }
+                    runCatching {
+                        rpc.readPaneSmart(
+                            paneId = paneId,
+                            source = "recent",
+                            stripAnsi = stripAnsi,
+                            lines = lines,
+                            ifNoneMatch = lastPaneEtag,
+                        )
+                    }.getOrElse {
+                        rpc.readPaneSmart(
+                            paneId = paneId,
+                            source = "visible",
+                            stripAnsi = stripAnsi,
+                            lines = null,
+                            ifNoneMatch = lastPaneEtag,
+                        )
+                    }
                 }
-                PaneReadMode.HISTORY -> rpc.readRecent(paneId, lines = lines)
+                PaneReadMode.HISTORY -> rpc.readPaneSmart(
+                    paneId = paneId,
+                    source = "recent",
+                    stripAnsi = true,
+                    lines = lines,
+                    ifNoneMatch = lastPaneEtag,
+                )
             }
+            if (smart.etag != null) {
+                lastPaneEtag = smart.etag
+            }
+            if (smart.notModified) {
+                val cur = _uiState.value.paneViewer
+                if (cur != null && cur.loading) {
+                    _uiState.update { s ->
+                        s.paneViewer?.let { s.copy(paneViewer = it.copy(loading = false, error = null)) } ?: s
+                    }
+                }
+                return false
+            }
+            val result = smart.read ?: return false
             val cleaned = AnsiParser.trimTrailingBlankLines(result.text)
             val currentViewer = _uiState.value.paneViewer
             if (currentViewer == null || currentViewer.pane.paneId != paneId || currentViewer.mode != mode) {
-                return
+                return false
             }
             if (cleaned == currentViewer.rawText && result.revision == currentViewer.revision && !currentViewer.loading) {
-                return
+                return false
             }
             val annotated = AnsiParser.parse(cleaned)
             val mobileDoc = MobilePaneFormatter.format(cleaned)
@@ -1100,6 +1175,7 @@ class AppController(
                     )
                 )
             }
+            return true
         } catch (e: Exception) {
             resetRpcIfBroken(hostId)
             _uiState.update { s ->
@@ -1112,6 +1188,7 @@ class AppController(
                     )
                 )
             }
+            return false
         }
     }
 

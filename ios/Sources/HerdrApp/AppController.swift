@@ -83,6 +83,9 @@ final class AppController: ObservableObject {
     private let pathMonitor = NWPathMonitor()
     private var lastPathSummary: String? = nil
     private var inForeground: Bool = true
+    private var lastSnapshotEtag: String? = nil
+    private var lastPaneEtag: String? = nil
+    private var paneIdleStreak: Int = 0
 
     var diagHostId: String { diagHostClient.hostId }
 
@@ -95,7 +98,7 @@ final class AppController: ObservableObject {
     }
 
     static var appVersion: String {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.10.3"
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.10.4"
     }
 
     init() {
@@ -422,8 +425,10 @@ final class AppController: ObservableObject {
 
     func openPane(_ pane: HerdrPane) {
         guard let host = selectedHost else { return }
+        lastPaneEtag = nil
+        paneIdleStreak = 0
         screen = .pane
-        paneViewer = PaneViewerState(host: host, pane: pane)
+        paneViewer = PaneViewerState(host: host, pane: pane, historyLines: 200)
         startPanePolling(hostId: host.hostId, paneId: pane.paneId)
     }
 
@@ -435,7 +440,10 @@ final class AppController: ObservableObject {
     }
 
     func toggleCompactMobile() {
+        lastPaneEtag = nil
+        paneIdleStreak = 0
         paneViewer?.compactMobile.toggle()
+        refreshPaneNow()
     }
 
     func toggleWrapLines() {
@@ -450,8 +458,10 @@ final class AppController: ObservableObject {
 
     func togglePaneMode() {
         guard var v = paneViewer else { return }
+        lastPaneEtag = nil
+        paneIdleStreak = 0
         v.mode = (v.mode == .live) ? .history : .live
-        v.historyLines = (v.mode == .history) ? max(v.historyLines, 800) : 300
+        v.historyLines = (v.mode == .history) ? max(v.historyLines, 800) : 200
         v.loading = true
         v.error = nil
         paneViewer = v
@@ -465,6 +475,7 @@ final class AppController: ObservableObject {
 
     func loadMoreHistory() {
         guard var v = paneViewer else { return }
+        lastPaneEtag = nil
         let next = v.historyLines < 800 ? 800 : (v.historyLines < 1600 ? 1600 : 3000)
         v.mode = .history
         v.historyLines = next
@@ -472,12 +483,14 @@ final class AppController: ObservableObject {
         v.error = nil
         paneViewer = v
         stopPanePolling()
-        Task { await fetchPaneOnce(hostId: v.host.hostId, paneId: v.pane.paneId, mode: .history, lines: next) }
+        Task { _ = await fetchPaneOnce(hostId: v.host.hostId, paneId: v.pane.paneId, mode: .history, lines: next) }
     }
 
     func refreshPaneNow() {
         guard let v = paneViewer else { return }
-        Task { await fetchPaneOnce(hostId: v.host.hostId, paneId: v.pane.paneId, mode: v.mode, lines: v.historyLines) }
+        lastPaneEtag = nil
+        paneIdleStreak = 0
+        Task { _ = await fetchPaneOnce(hostId: v.host.hostId, paneId: v.pane.paneId, mode: v.mode, lines: v.historyLines) }
     }
 
     // MARK: - Messaging & Keys
@@ -515,8 +528,9 @@ final class AppController: ObservableObject {
             do {
                 let tunnel = await getOrCreateTunnel(hostId: hostId)
                 try await tunnel.sendText(paneId: paneId, text: finalPayload, pressEnter: pressEnter)
+                paneIdleStreak = 0
                 try? await Task.sleep(nanoseconds: 150_000_000)
-                await fetchPaneOnce(hostId: hostId, paneId: paneId, mode: mode, lines: lines)
+                _ = await fetchPaneOnce(hostId: hostId, paneId: paneId, mode: mode, lines: lines)
             } catch {
                 closeActiveTunnel()
                 paneViewer?.error = error.localizedDescription
@@ -537,8 +551,9 @@ final class AppController: ObservableObject {
             do {
                 let tunnel = await getOrCreateTunnel(hostId: hostId)
                 try await tunnel.sendKeys(paneId: paneId, keys: [key])
+                paneIdleStreak = 0
                 try? await Task.sleep(nanoseconds: 120_000_000)
-                await fetchPaneOnce(hostId: hostId, paneId: paneId, mode: mode, lines: lines)
+                _ = await fetchPaneOnce(hostId: hostId, paneId: paneId, mode: mode, lines: lines)
             } catch {
                 closeActiveTunnel()
                 paneViewer?.error = error.localizedDescription
@@ -745,7 +760,7 @@ final class AppController: ObservableObject {
         snapshotPollTask?.cancel()
         snapshotPollTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
                 guard !Task.isCancelled, let self else { break }
                 if self.screen == .workspaces,
                    self.discovery.connectionState == .connected,
@@ -763,12 +778,28 @@ final class AppController: ObservableObject {
 
     private func startPanePolling(hostId: String, paneId: String) {
         panePollTask?.cancel()
+        paneIdleStreak = 0
         panePollTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { break }
-                let lines = self.paneViewer?.historyLines ?? 300
-                await self.fetchPaneOnce(hostId: hostId, paneId: paneId, mode: .live, lines: lines)
-                try? await Task.sleep(nanoseconds: 550_000_000)
+                let lines = self.paneViewer?.historyLines ?? 200
+                let changed = await self.fetchPaneOnce(hostId: hostId, paneId: paneId, mode: .live, lines: lines)
+                if changed {
+                    self.paneIdleStreak = 0
+                } else {
+                    self.paneIdleStreak = min(self.paneIdleStreak + 1, 100)
+                }
+                let delayNs: UInt64
+                if self.paneIdleStreak == 0 {
+                    delayNs = 650_000_000
+                } else if self.paneIdleStreak < 5 {
+                    delayNs = 1_100_000_000
+                } else if self.paneIdleStreak < 12 {
+                    delayNs = 2_000_000_000
+                } else {
+                    delayNs = 3_000_000_000
+                }
+                try? await Task.sleep(nanoseconds: delayNs)
             }
         }
     }
@@ -780,13 +811,20 @@ final class AppController: ObservableObject {
 
     private func loadSnapshot(hostId: String, showSpinner: Bool) async {
         if showSpinner {
+            lastSnapshotEtag = nil
             snapshotLoading = true
             snapshotError = nil
         }
         do {
             let tunnel = await getOrCreateTunnel(hostId: hostId)
-            let snap = try await tunnel.snapshot()
-            guard selectedHostId == hostId else { return }
+            let smart = try await tunnel.snapshotSmart(ifNoneMatch: showSpinner ? nil : lastSnapshotEtag)
+            if let etag = smart.etag { lastSnapshotEtag = etag }
+            if smart.notModified {
+                snapshotLoading = false
+                snapshotError = nil
+                return
+            }
+            guard let snap = smart.snapshot, selectedHostId == hostId else { return }
             snapshot = snap
             snapshotLoading = false
             snapshotError = nil
@@ -803,27 +841,56 @@ final class AppController: ObservableObject {
         }
     }
 
-    private func fetchPaneOnce(hostId: String, paneId: String, mode: PaneReadMode, lines: Int) async {
+    @discardableResult
+    private func fetchPaneOnce(hostId: String, paneId: String, mode: PaneReadMode, lines: Int) async -> Bool {
         do {
             let tunnel = await getOrCreateTunnel(hostId: hostId)
-            let result: PaneReadResult
+            let stripAnsi = (mode == .history) || (paneViewer?.compactMobile ?? true)
+            let smart: SmartPaneReadResult
             if mode == .live {
-                if let ansi = try? await tunnel.readRecentAnsi(paneId: paneId, lines: lines) {
-                    result = ansi
+                if let recent = try? await tunnel.readPaneSmart(
+                    paneId: paneId,
+                    source: "recent",
+                    stripAnsi: stripAnsi,
+                    lines: lines,
+                    ifNoneMatch: lastPaneEtag
+                ) {
+                    smart = recent
                 } else {
-                    result = try await tunnel.readVisible(paneId: paneId)
+                    smart = try await tunnel.readPaneSmart(
+                        paneId: paneId,
+                        source: "visible",
+                        stripAnsi: stripAnsi,
+                        lines: nil,
+                        ifNoneMatch: lastPaneEtag
+                    )
                 }
             } else {
-                result = try await tunnel.readRecent(paneId: paneId, lines: lines)
+                smart = try await tunnel.readPaneSmart(
+                    paneId: paneId,
+                    source: "recent",
+                    stripAnsi: true,
+                    lines: lines,
+                    ifNoneMatch: lastPaneEtag
+                )
             }
+            if let etag = smart.etag { lastPaneEtag = etag }
+            if smart.notModified {
+                if paneViewer?.loading == true {
+                    paneViewer?.loading = false
+                    paneViewer?.error = nil
+                }
+                return false
+            }
+            guard let result = smart.read else { return false }
 
             let cleaned = AnsiParser.trimTrailingBlankLines(result.text)
             guard var current = paneViewer,
                   current.pane.paneId == paneId,
-                  current.mode == mode else { return }
+                  current.mode == mode else { return false }
 
             if cleaned == current.rawText && result.revision == current.revision && !current.loading {
-                return
+                return false
             }
 
             let rawParsed = FilePathDetector.attachLinks(to: AnsiParser.parse(cleaned))
@@ -838,11 +905,13 @@ final class AppController: ObservableObject {
             current.loading = false
             current.error = nil
             paneViewer = current
+            return true
         } catch {
             closeActiveTunnel()
-            guard paneViewer?.pane.paneId == paneId else { return }
+            guard paneViewer?.pane.paneId == paneId else { return false }
             paneViewer?.loading = false
             paneViewer?.error = error.localizedDescription
+            return false
         }
     }
 

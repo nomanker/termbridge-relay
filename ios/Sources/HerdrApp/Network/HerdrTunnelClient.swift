@@ -6,6 +6,18 @@ struct DownloadedFileMeta {
     let mime: String
 }
 
+struct SmartSnapshotResult {
+    let notModified: Bool
+    let etag: String?
+    let snapshot: HerdrSnapshot?
+}
+
+struct SmartPaneReadResult {
+    let notModified: Bool
+    let etag: String?
+    let read: PaneReadResult?
+}
+
 enum TunnelError: Error, LocalizedError {
     case closed(String)
     case timeout(String)
@@ -36,11 +48,19 @@ actor HerdrTunnelClient {
     private var nextStreamId: UInt32 = 1
     private var closed = false
     private var isReady = false
+    private var smartRpcSupported = true
     private var readyWaiters: [CheckedContinuation<Void, Error>] = []
 
     private struct PendingRpc {
         var openWaiter: CheckedContinuation<Void, Error>?
         var responseWaiter: CheckedContinuation<String, Error>?
+        var buffer = Data()
+        var opened = false
+    }
+
+    private struct PendingSmartRpc {
+        var openWaiter: CheckedContinuation<Void, Error>?
+        var rawWaiter: CheckedContinuation<Data, Error>?
         var buffer = Data()
         var opened = false
     }
@@ -64,6 +84,7 @@ actor HerdrTunnelClient {
     }
 
     private var pendingRpcs: [UInt32: PendingRpc] = [:]
+    private var pendingSmartRpcs: [UInt32: PendingSmartRpc] = [:]
     private var pendingDownloads: [UInt32: PendingDownload] = [:]
     private var inputTail: Task<Void, Never>?
 
@@ -93,6 +114,39 @@ actor HerdrTunnelClient {
     func snapshot() async throws -> HerdrSnapshot {
         let data = try await callHerdr(method: "session.snapshot", params: [:])
         return try HerdrParser.parseSnapshot(jsonData: data)
+    }
+
+    func snapshotSmart(ifNoneMatch: String?) async throws -> SmartSnapshotResult {
+        let (notMod, etag, data) = try await callHerdrSmart(method: "session.snapshot", params: [:], ifNoneMatch: ifNoneMatch)
+        if notMod {
+            return SmartSnapshotResult(notModified: true, etag: etag, snapshot: nil)
+        }
+        guard let data else { throw TunnelError.remote("Herdr 返回空 snapshot") }
+        return SmartSnapshotResult(notModified: false, etag: etag, snapshot: try HerdrParser.parseSnapshot(jsonData: data))
+    }
+
+    func readPaneSmart(
+        paneId: String,
+        source: String,
+        stripAnsi: Bool,
+        lines: Int?,
+        ifNoneMatch: String?
+    ) async throws -> SmartPaneReadResult {
+        var params: [String: Any] = [
+            "pane_id": paneId,
+            "source": source,
+            "format": stripAnsi ? "text" : "ansi",
+            "strip_ansi": stripAnsi,
+        ]
+        if let lines, source == "recent" {
+            params["lines"] = lines
+        }
+        let (notMod, etag, data) = try await callHerdrSmart(method: "pane.read", params: params, ifNoneMatch: ifNoneMatch)
+        if notMod {
+            return SmartPaneReadResult(notModified: true, etag: etag, read: nil)
+        }
+        guard let data else { throw TunnelError.remote("Herdr 返回空终端内容") }
+        return SmartPaneReadResult(notModified: false, etag: etag, read: try HerdrParser.parsePaneRead(jsonData: data))
     }
 
     func readVisible(paneId: String) async throws -> PaneReadResult {
@@ -322,6 +376,68 @@ actor HerdrTunnelClient {
         return Data(line.utf8)
     }
 
+    private func callHerdrSmart(method: String, params: [String: Any], ifNoneMatch: String?) async throws -> (Bool, String?, Data?) {
+        if !smartRpcSupported {
+            let data = try await callHerdr(method: method, params: params)
+            return (false, nil, data)
+        }
+        try await awaitReady()
+        guard let ws = wsTask, !closed else { throw TunnelError.closed("隧道已断开") }
+
+        let id = "i\(seq)"
+        seq += 1
+        var envelope: [String: Any] = [
+            "req": ["id": id, "method": method, "params": params],
+            "gzip": true,
+        ]
+        if let etag = ifNoneMatch, !etag.isEmpty {
+            envelope["if_none_match"] = etag
+        }
+        var envData = try JSONSerialization.data(withJSONObject: envelope)
+        envData.append(0x0A)
+
+        let streamId = allocateStreamId()
+        pendingSmartRpcs[streamId] = PendingSmartRpc()
+        defer { pendingSmartRpcs.removeValue(forKey: streamId) }
+
+        try await ws.send(.data(Frame.encodeStreamOpen(streamId: streamId, target: "herdr-smart")))
+        do {
+            try await waitForSmartOpen(streamId: streamId)
+        } catch {
+            if error.localizedDescription.lowercased().contains("unsupported tunnel target") {
+                smartRpcSupported = false
+                let data = try await callHerdr(method: method, params: params)
+                return (false, nil, data)
+            }
+            throw error
+        }
+
+        try await ws.send(.data(Frame.encodeStreamData(streamId: streamId, data: envData)))
+        try await ws.send(.data(Frame.encodeStreamHalfClose(streamId: streamId)))
+
+        let raw = try await waitForSmartRaw(streamId: streamId)
+        let nl = raw.firstIndex(of: 0x0A)
+        let headerSlice = nl.map { raw[..<$0] } ?? raw[...]
+        guard let header = try JSONSerialization.jsonObject(with: Data(headerSlice)) as? [String: Any] else {
+            throw TunnelError.remote("无效的 smart RPC 响应头")
+        }
+        if let err = header["error"] as? String, !err.isEmpty {
+            throw TunnelError.remote(err)
+        }
+        let etag = (header["etag"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        if (header["not_modified"] as? Bool) == true {
+            return (true, etag, nil)
+        }
+        let bodyData: Data
+        if let nl, raw.index(after: nl) < raw.endIndex {
+            bodyData = Data(raw[raw.index(after: nl)...])
+        } else {
+            bodyData = Data()
+        }
+        let decoded = ((header["gzip"] as? Bool) == true) ? try GzipDecoder.gunzip(bodyData) : bodyData
+        return (false, etag, decoded)
+    }
+
     private func allocateStreamId() -> UInt32 {
         let id = nextStreamId
         nextStreamId &+= 1
@@ -390,6 +506,13 @@ actor HerdrTunnelClient {
                 pendingRpcs[sid] = rpc
                 w?.resume()
             }
+            if var smart = pendingSmartRpcs[sid] {
+                smart.opened = true
+                let w = smart.openWaiter
+                smart.openWaiter = nil
+                pendingSmartRpcs[sid] = smart
+                w?.resume()
+            }
             if let dl = pendingDownloads[sid] {
                 dl.opened = true
                 let w = dl.openWaiter
@@ -403,6 +526,10 @@ actor HerdrTunnelClient {
                 rpc.openWaiter?.resume(throwing: err)
                 rpc.responseWaiter?.resume(throwing: err)
             }
+            if let smart = pendingSmartRpcs.removeValue(forKey: sid) {
+                smart.openWaiter?.resume(throwing: err)
+                smart.rawWaiter?.resume(throwing: err)
+            }
             if let dl = pendingDownloads.removeValue(forKey: sid) {
                 cleanupDownload(dl, deleteFile: true)
                 dl.openWaiter?.resume(throwing: err)
@@ -412,6 +539,11 @@ actor HerdrTunnelClient {
         case .streamData(let sid, let chunk):
             if let dl = pendingDownloads[sid] {
                 appendDownloadChunk(dl, sid: sid, chunk: chunk)
+                return
+            }
+            if var smart = pendingSmartRpcs[sid] {
+                smart.buffer.append(chunk)
+                pendingSmartRpcs[sid] = smart
                 return
             }
             if var rpc = pendingRpcs[sid] {
@@ -432,6 +564,19 @@ actor HerdrTunnelClient {
         case .streamHalfClose(let sid), .streamClose(let sid):
             if let dl = pendingDownloads.removeValue(forKey: sid) {
                 finishDownload(dl)
+                return
+            }
+            if var smart = pendingSmartRpcs[sid] {
+                let w = smart.rawWaiter
+                smart.rawWaiter = nil
+                pendingSmartRpcs[sid] = smart
+                if !smart.buffer.isEmpty {
+                    w?.resume(returning: smart.buffer)
+                } else {
+                    let err = TunnelError.remote("Herdr 返回空响应")
+                    smart.openWaiter?.resume(throwing: err)
+                    w?.resume(throwing: err)
+                }
                 return
             }
             if var rpc = pendingRpcs[sid] {
@@ -631,6 +776,31 @@ actor HerdrTunnelClient {
         }
     }
 
+    private func waitForSmartOpen(streamId: UInt32) async throws {
+        if pendingSmartRpcs[streamId]?.opened == true { return }
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            if pendingSmartRpcs[streamId]?.opened == true {
+                cont.resume()
+            } else if var smart = pendingSmartRpcs[streamId] {
+                smart.openWaiter = cont
+                pendingSmartRpcs[streamId] = smart
+            } else {
+                cont.resume(throwing: TunnelError.closed("流已取消"))
+            }
+        }
+    }
+
+    private func waitForSmartRaw(streamId: UInt32) async throws -> Data {
+        try await withCheckedThrowingContinuation { cont in
+            if var smart = pendingSmartRpcs[streamId] {
+                smart.rawWaiter = cont
+                pendingSmartRpcs[streamId] = smart
+            } else {
+                cont.resume(throwing: TunnelError.closed("流已关闭"))
+            }
+        }
+    }
+
     private func failAll(_ error: Error) {
         closed = true
         let rWaiters = readyWaiters
@@ -642,6 +812,13 @@ actor HerdrTunnelClient {
         for (_, rpc) in rpcs {
             rpc.openWaiter?.resume(throwing: error)
             rpc.responseWaiter?.resume(throwing: error)
+        }
+
+        let smarts = pendingSmartRpcs
+        pendingSmartRpcs.removeAll()
+        for (_, s) in smarts {
+            s.openWaiter?.resume(throwing: error)
+            s.rawWaiter?.resume(throwing: error)
         }
 
         let dls = pendingDownloads

@@ -10,6 +10,18 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
+data class SmartSnapshotResult(
+    val notModified: Boolean,
+    val etag: String?,
+    val snapshot: HerdrSnapshot?,
+)
+
+data class SmartPaneReadResult(
+    val notModified: Boolean,
+    val etag: String?,
+    val read: PaneReadResult?,
+)
+
 /**
  * High-level typed client for Herdr's public NDJSON Unix-socket API,
  * tunneled through [HerdrTunnelClient].
@@ -26,6 +38,54 @@ class HerdrRpcClient(
     suspend fun snapshot(): HerdrSnapshot {
         val resp = call("session.snapshot", JSONObject())
         return HerdrParser.parseSnapshot(resp)
+    }
+
+    suspend fun snapshotSmart(ifNoneMatch: String? = null): SmartSnapshotResult {
+        val req = JSONObject()
+            .put("id", "m${seq.getAndIncrement()}")
+            .put("method", "session.snapshot")
+            .put("params", JSONObject())
+        val smart = tunnel.requestSmartNdjson(req, ifNoneMatch = ifNoneMatch)
+        if (smart.notModified) {
+            return SmartSnapshotResult(notModified = true, etag = smart.etag, snapshot = null)
+        }
+        val body = smart.body ?: throw IllegalStateException("Herdr 返回空 snapshot")
+        return SmartSnapshotResult(
+            notModified = false,
+            etag = smart.etag,
+            snapshot = HerdrParser.parseSnapshot(JSONObject(body)),
+        )
+    }
+
+    suspend fun readPaneSmart(
+        paneId: String,
+        source: String,
+        stripAnsi: Boolean,
+        lines: Int?,
+        ifNoneMatch: String? = null,
+    ): SmartPaneReadResult {
+        val params = JSONObject()
+            .put("pane_id", paneId)
+            .put("source", source)
+            .put("format", if (stripAnsi) "text" else "ansi")
+            .put("strip_ansi", stripAnsi)
+        if (lines != null && source == "recent") {
+            params.put("lines", lines)
+        }
+        val req = JSONObject()
+            .put("id", "m${seq.getAndIncrement()}")
+            .put("method", "pane.read")
+            .put("params", params)
+        val smart = tunnel.requestSmartNdjson(req, ifNoneMatch = ifNoneMatch)
+        if (smart.notModified) {
+            return SmartPaneReadResult(notModified = true, etag = smart.etag, read = null)
+        }
+        val body = smart.body ?: throw IllegalStateException("Herdr 返回空终端内容")
+        return SmartPaneReadResult(
+            notModified = false,
+            etag = smart.etag,
+            read = HerdrParser.parsePaneRead(JSONObject(body)),
+        )
     }
 
     suspend fun readVisible(paneId: String): PaneReadResult {
