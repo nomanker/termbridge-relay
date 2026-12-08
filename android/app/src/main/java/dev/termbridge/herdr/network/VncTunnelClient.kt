@@ -4,7 +4,6 @@ import dev.termbridge.herdr.data.AppDiagnostics
 import dev.termbridge.herdr.data.PairingConfig
 import dev.termbridge.herdr.protocol.Auth
 import dev.termbridge.herdr.protocol.Frame
-import dev.termbridge.herdr.protocol.RelayFrame
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -43,7 +42,7 @@ class VncTunnelClient(
     @Volatile private var httpClient: OkHttpClient? = null
     @Volatile private var webSocket: WebSocket? = null
 
-    private val streamId: Long = 1L
+    private val streamId: Int = 1
 
     fun start() {
         scope.launch {
@@ -74,26 +73,32 @@ class VncTunnelClient(
                     if (closed.get()) return
                     val frame = runCatching { Frame.decode(bytes.toByteArray()) }.getOrNull() ?: return
                     when (frame) {
-                        is RelayFrame.Control -> handleControl(webSocket, frame.msg)
-                        is RelayFrame.StreamOpenOk -> {
+                        is Frame.Decoded.Control -> handleControl(webSocket, frame.message)
+                        is Frame.Decoded.StreamOpenOk -> {
                             if (frame.streamId == streamId && streamOpened.compareAndSet(false, true)) {
                                 AppDiagnostics.info("VNC", "stream open ok host=$hostId")
                                 onOpen()
                             }
                         }
-                        is RelayFrame.StreamData -> {
+                        is Frame.Decoded.StreamData -> {
                             if (frame.streamId == streamId) {
                                 onData(frame.data)
                             }
                         }
-                        is RelayFrame.StreamError -> {
+                        is Frame.Decoded.StreamError -> {
                             if (frame.streamId == streamId) {
                                 AppDiagnostics.warn("VNC", "stream error: ${frame.reason}")
                                 emitError(frame.reason)
                                 closeInternal(notify = false)
                             }
                         }
-                        is RelayFrame.StreamHalfClose, is RelayFrame.StreamClose -> {
+                        is Frame.Decoded.StreamHalfClose -> {
+                            if (frame.streamId == streamId) {
+                                emitClose("远端屏幕共享已关闭连接")
+                                closeInternal(notify = false)
+                            }
+                        }
+                        is Frame.Decoded.StreamClose -> {
                             if (frame.streamId == streamId) {
                                 emitClose("远端屏幕共享已关闭连接")
                                 closeInternal(notify = false)

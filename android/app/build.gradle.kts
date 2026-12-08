@@ -11,8 +11,8 @@ android {
         applicationId = "dev.termbridge.herdr"
         minSdk = 24
         targetSdk = 36
-        versionCode = 29
-        versionName = "0.10.15"
+        versionCode = 30
+        versionName = "0.10.16"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
