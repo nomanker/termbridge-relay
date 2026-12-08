@@ -570,10 +570,10 @@ final class RelayRuntime: ObservableObject {
         proc.environment = env
 
         let inPipe = Pipe()
-        let errPipe = Pipe()
         proc.standardInput = inPipe
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = errPipe
+        let logHandle = Self.openHostLogFileHandle()
+        proc.standardOutput = logHandle ?? FileHandle.nullDevice
+        proc.standardError = logHandle ?? FileHandle.nullDevice
 
         proc.terminationHandler = { [weak self] p in
             Task { @MainActor [weak self] in
@@ -586,13 +586,24 @@ final class RelayRuntime: ObservableObject {
 
         do {
             try proc.run()
+            try? logHandle?.close()
             hostProcess = proc
             hostStdinPipe = inPipe
             hostSharingActive = true
         } catch {
+            try? logHandle?.close()
             lastError = "启动本机共享失败：\(error.localizedDescription)"
             hostSharingActive = false
         }
+    }
+
+    private static func openHostLogFileHandle() -> FileHandle? {
+        let fm = FileManager.default
+        let logDir = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/TermBridgeHerdr", isDirectory: true)
+        try? fm.createDirectory(at: logDir, withIntermediateDirectories: true)
+        let logURL = logDir.appendingPathComponent("host.log")
+        fm.createFile(atPath: logURL.path, contents: nil)
+        return try? FileHandle(forWritingTo: logURL)
     }
 
     private func stopHostBridge() {

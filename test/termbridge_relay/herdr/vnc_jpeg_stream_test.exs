@@ -67,6 +67,20 @@ defmodule TermbridgeRelay.Herdr.VncJpegStreamTest do
         fbu = <<0, 0, 1::16, 0::16, 0::16, 64::16, 64::16, 0::signed-32, pixels::binary>>
         :ok = :gen_tcp.send(srv, fbu)
 
+        # 10. Expect PointerEvent (6B) + incremental FramebufferUpdateRequest (10B)
+        {:ok, <<5, 1, 32::16, 32::16>>} = :gen_tcp.recv(srv, 6, 2_000)
+        {:ok, <<3, 1, 0::16, 0::16, 64::16, 64::16>>} = :gen_tcp.recv(srv, 10, 2_000)
+
+        # 11. Send Frame #2 with a tiny 16x16 raw rect (256 px) + a 20x20 noisy rect
+        small_px = :binary.copy(<<10, 20, 30, 255>>, 16 * 16)
+        noisy_px = :crypto.strong_rand_bytes(20 * 20 * 4)
+
+        fbu2 =
+          <<0, 0, 2::16, 0::16, 0::16, 16::16, 16::16, 0::signed-32, small_px::binary, 16::16,
+            0::16, 20::16, 20::16, 0::signed-32, noisy_px::binary>>
+
+        :ok = :gen_tcp.send(srv, fbu2)
+
         :gen_tcp.close(srv)
         :gen_tcp.close(listen)
       end)
@@ -107,22 +121,48 @@ defmodule TermbridgeRelay.Herdr.VncJpegStreamTest do
     fbu_req = <<3, 0, 0::16, 0::16, 64::16, 64::16>>
     UnixStream.write(pid, set_pf <> set_enc <> fbu_req)
 
-    # Receive transcoded Tight JPEG FramebufferUpdate!
-    out = recv_until_eof(key, <<>>)
-    assert <<0, 0, 1::16, 0::16, 0::16, 64::16, 64::16, 7::signed-32, 0x90, rest::binary>> = out
-    {jpeg_len, jpeg} = decode_compact_length(rest)
+    # Receive transcoded Tight JPEG FramebufferUpdate #1!
+    {fbu1_hdr, buf} = recv_bytes(key, 17, <<>>)
+    assert <<0, 0, 1::16, 0::16, 0::16, 64::16, 64::16, 7::signed-32, 0x90>> = fbu1_hdr
+    {jpeg_len, buf} = recv_compact_len(key, buf)
+    {jpeg, buf} = recv_bytes(key, jpeg_len, buf)
     assert byte_size(jpeg) == jpeg_len
-    # Valid JPEG SOI + EOI markers, much smaller than 16,384 raw bytes
     assert binary_part(jpeg, 0, 2) == <<0xFF, 0xD8>>
     assert byte_size(jpeg) < 2_000
+
+    # Send PointerEvent + Frame #2 incremental request, verify Frame #2 arrives cleanly
+    UnixStream.write(pid, <<5, 1, 32::16, 32::16, 3, 1, 0::16, 0::16, 64::16, 64::16>>)
+    fbu2 = recv_until_eof(key, buf)
+    assert <<0, 0, 2::16, _rest::binary>> = fbu2
 
     Task.await(server_task, 3_000)
   end
 
-  defp recv_bytes(key, need, acc \\ <<>>)
+  defp recv_compact_len(key, buf) do
+    {<<b0>>, buf} = recv_bytes(key, 1, buf)
+
+    if b0 < 128 do
+      {b0, buf}
+    else
+      {<<b1>>, buf} = recv_bytes(key, 1, buf)
+
+      if b1 < 128 do
+        {Bitwise.band(b0, 0x7F) + Bitwise.bsl(b1, 7), buf}
+      else
+        {<<b2>>, buf} = recv_bytes(key, 1, buf)
+        {Bitwise.band(b0, 0x7F) + Bitwise.bsl(Bitwise.band(b1, 0x7F), 7) + Bitwise.bsl(b2, 14), buf}
+      end
+    end
+  end
+
+  defp recv_bytes(key, need) do
+    {taken, _rest} = recv_bytes(key, need, <<>>)
+    taken
+  end
 
   defp recv_bytes(_key, need, acc) when byte_size(acc) >= need do
-    binary_part(acc, 0, need)
+    <<taken::binary-size(^need), rest::binary>> = acc
+    {taken, rest}
   end
 
   defp recv_bytes(key, need, acc) do
@@ -141,15 +181,5 @@ defmodule TermbridgeRelay.Herdr.VncJpegStreamTest do
     after
       2_000 -> flunk("timed out waiting for eof (got #{byte_size(acc)} bytes)")
     end
-  end
-
-  defp decode_compact_length(<<b0, rest::binary>>) when b0 < 128, do: {b0, rest}
-
-  defp decode_compact_length(<<b0, b1, rest::binary>>) when b1 < 128 do
-    {Bitwise.band(b0, 0x7F) + Bitwise.bsl(b1, 7), rest}
-  end
-
-  defp decode_compact_length(<<b0, b1, b2, rest::binary>>) do
-    {Bitwise.band(b0, 0x7F) + Bitwise.bsl(Bitwise.band(b1, 0x7F), 7) + Bitwise.bsl(b2, 14), rest}
   end
 end

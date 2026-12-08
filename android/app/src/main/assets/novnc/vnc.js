@@ -18,6 +18,8 @@ let connected = false;
 let rxBytesTotal = 0;
 let rxChunksTotal = 0;
 let frameCount = 0;
+let clickCount = 0;
+let reqCount = 0;
 let lastProgressBucket = -1;
 
 // Desktop geometry & GPU-accelerated zoom/pan state
@@ -193,7 +195,14 @@ function sendPointer(pt, mask) {
 
 function sendClick(clientX, clientY, right = false) {
   const pt = clientToMacPoint(clientX, clientY, false);
-  if (!pt) return;
+  if (!pt) {
+    logNative('W', `tap ignored outside desktop (${Math.round(clientX)},${Math.round(clientY)})`);
+    return;
+  }
+  clickCount += 1;
+  if (clickCount <= 5) {
+    logNative('I', `tap #${clickCount} (${pt.x},${pt.y}) right=${right}`);
+  }
   sendPointer(pt, right ? 4 : 1);
   sendPointer(pt, 0);
 }
@@ -244,7 +253,15 @@ function requestFrame(incremental) {
   view.setUint16(4, r.y);
   view.setUint16(6, r.width);
   view.setUint16(8, r.height);
-  refreshInFlight = true;
+  // Only block on non-incremental full refreshes; an idle incremental wait
+  // must allow pan/zoom full refreshes to wake the server immediately.
+  if (!incremental) {
+    refreshInFlight = true;
+  }
+  reqCount += 1;
+  if (reqCount <= 5) {
+    logNative('I', `req #${reqCount} inc=${incremental ? 1 : 0} rect=${r.x},${r.y},${r.width}x${r.height}`);
+  }
   sendRawBytes(pkt);
 }
 
@@ -258,6 +275,8 @@ function onFrameRendered() {
     layoutViewport(false);
     logNative('I', `first frame painted canvas=${fbWidth}x${fbHeight} rx=${rxBytesTotal}B chunks=${rxChunksTotal}`);
     notifyStatus('connected', `${fbWidth}×${fbHeight}`);
+  } else if (frameCount <= 5 || frameCount % 30 === 0) {
+    logNative('I', `frame #${frameCount} painted rx=${rxBytesTotal}B chunks=${rxChunksTotal}`);
   }
   const next = queuedIncremental;
   queuedIncremental = null;
@@ -395,6 +414,11 @@ function cleanupRfb() {
   frameTimeoutTimer = null;
   viewportRefreshTimer = null;
   nextUpdateTimer = null;
+  if (rfb) {
+    const prevRfb = rfb;
+    rfb = null;
+    try { prevRfb.disconnect(); } catch (_) {}
+  }
   firstFramePainted = false;
   connected = false;
   refreshInFlight = false;
@@ -402,13 +426,11 @@ function cleanupRfb() {
   rxBytesTotal = 0;
   rxChunksTotal = 0;
   frameCount = 0;
+  clickCount = 0;
+  reqCount = 0;
   lastProgressBucket = -1;
   lastViewportKey = '';
   mouseMask = 0;
-  if (rfb) {
-    try { rfb.disconnect(); } catch (_) {}
-    rfb = null;
-  }
   channel = null;
   screenEl.innerHTML = '';
 }

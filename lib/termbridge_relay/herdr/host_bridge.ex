@@ -386,7 +386,7 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
          ) do
       {:ok, socket} ->
         {:ok, worker_pid} =
-          VncJpegStream.start_link(socket: socket, owner: self(), stream_key: key)
+          VncJpegStream.start(socket: socket, owner: self(), stream_key: key)
 
         :ok = :gen_tcp.controlling_process(socket, worker_pid)
         UnixStream.activate(worker_pid)

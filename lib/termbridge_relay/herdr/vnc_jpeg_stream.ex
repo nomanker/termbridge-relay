@@ -30,12 +30,17 @@ defmodule TermbridgeRelay.Herdr.VncJpegStream do
   @enc_raw 0
   @enc_tight 7
   @enc_desktop_size -223
-  @initial_quality 65
-  @min_quality 48
-  @max_quality 76
+  @enc_last_rect -224
+  @initial_quality 58
+  @min_quality 42
+  @max_quality 72
 
   def start_link(opts) do
     GenServer.start_link(__MODULE__, opts)
+  end
+
+  def start(opts) do
+    GenServer.start(__MODULE__, opts)
   end
 
   @doc """
@@ -140,6 +145,9 @@ defmodule TermbridgeRelay.Herdr.VncJpegStream do
        fb_w: 0,
        fb_h: 0,
        quality: @initial_quality,
+       frame_seq: 0,
+       fbu_raw_bytes: 0,
+       fbu_started_ms: 0,
        c_buf: <<>>,
        # O(1) append server buffer: {chunks_list_rev, total_bytes}
        s_chunks: [],
@@ -409,7 +417,8 @@ defmodule TermbridgeRelay.Herdr.VncJpegStream do
   defp process_client_post_auth(%{c_buf: <<248, _::binary>>} = state), do: state
 
   # Unknown client extension (e.g. QEMU/Apple proprietary): forward verbatim
-  defp process_client_post_auth(%{c_buf: buf} = state) do
+  defp process_client_post_auth(%{c_buf: <<type::8, _::binary>> = buf} = state) do
+    Logger.warning("[vnc-jpeg] forwarding unknown client RFB msg type=#{type} len=#{byte_size(buf)}")
     send(state.writer, {:write, buf})
     %{state | c_buf: <<>>}
   end
@@ -603,7 +612,9 @@ defmodule TermbridgeRelay.Herdr.VncJpegStream do
         state
         | s_state: :rect_header,
           fbu_rects_left: num_rects,
-          fbu_out_rects: []
+          fbu_out_rects: [],
+          fbu_raw_bytes: 0,
+          fbu_started_ms: System.monotonic_time(:millisecond)
       })
     end
   end
@@ -617,6 +628,12 @@ defmodule TermbridgeRelay.Herdr.VncJpegStream do
     cond do
       enc == @enc_desktop_size ->
         state = %{state | fb_w: w, fb_h: h}
+        finish_rect(hdr, state)
+
+      enc == @enc_last_rect ->
+        finish_rect(hdr, %{state | fbu_rects_left: 1})
+
+      enc == @enc_raw and (w == 0 or h == 0) ->
         finish_rect(hdr, state)
 
       enc == @enc_raw and w > 0 and h > 0 and w * h <= @max_pixels ->
@@ -655,12 +672,19 @@ defmodule TermbridgeRelay.Herdr.VncJpegStream do
             next_q = adapt_quality(state.quality, byte_size(jpeg), w * h)
             {encode_tight_jpeg_rect(x, y, w, h, jpeg), %{state | quality: next_q}}
 
-          {_other, state} ->
+          {:ok, _jpeg, state} ->
+            {hdr <> pixels, state}
+
+          {:error, state} ->
             {hdr <> pixels, state}
         end
       end
 
-    finish_rect(encoded_rect, %{state | fbu_rect_hdr: nil})
+    finish_rect(encoded_rect, %{
+      state
+      | fbu_rect_hdr: nil,
+        fbu_raw_bytes: state.fbu_raw_bytes + raw_size
+    })
   end
 
   defp finish_rect(rect_bin, %{fbu_rects_left: 1, fbu_out_rects: acc} = state) do
@@ -669,11 +693,22 @@ defmodule TermbridgeRelay.Herdr.VncJpegStream do
     frame = IO.iodata_to_binary([<<0, 0, count::16>> | rects])
     emit_chunks(state.owner, state.stream_key, frame)
 
+    seq = state.frame_seq + 1
+    if seq <= 10 or rem(seq, 30) == 0 do
+      dt = System.monotonic_time(:millisecond) - state.fbu_started_ms
+      Logger.info(
+        "[vnc-jpeg] frame ##{seq} rects=#{count} raw=#{div(state.fbu_raw_bytes, 1024)}KB " <>
+          "out=#{div(byte_size(frame), 1024)}KB q=#{state.quality} #{dt}ms"
+      )
+    end
+
     process_server_post_auth(%{
       state
       | s_state: :msg_type,
         fbu_rects_left: 0,
-        fbu_out_rects: []
+        fbu_out_rects: [],
+        fbu_raw_bytes: 0,
+        frame_seq: seq
     })
   end
 
