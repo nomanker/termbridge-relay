@@ -239,6 +239,13 @@ class PairingStore(context: Context) {
         saveStore(ProfileStoreState(profiles = updatedList, activeProfileId = config.id))
     }
 
+    fun loadPreferChatMode(): Boolean =
+        prefs.getBoolean(KEY_PREFER_CHAT_MODE, false)
+
+    fun savePreferChatMode(prefer: Boolean) {
+        prefs.edit().putBoolean(KEY_PREFER_CHAT_MODE, prefer).apply()
+    }
+
     fun clear() {
         prefs.edit().clear().apply()
     }
@@ -251,5 +258,6 @@ class PairingStore(context: Context) {
         private const val KEY_SECRET = "secret"
         private const val KEY_TLS_PIN = "tls_pin"
         private const val KEY_PREFERRED_HOST_ID = "preferred_host_id"
+        private const val KEY_PREFER_CHAT_MODE = "prefer_chat_mode"
     }
 }

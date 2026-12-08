@@ -123,6 +123,8 @@ data class AppUiState(
     val updateState: AndroidUpdateState = AndroidUpdateState.Idle,
     val remoteDiagEnabled: Boolean = true,
     val diagHostId: String = "",
+    val preferChatMode: Boolean = false,
+    val lastOpenedPaneId: String? = null,
 ) {
     val herdrHosts: List<RemoteHost>
         get() = discovery.hosts.filter { it.isHerdrTunnel }
@@ -171,6 +173,7 @@ class AppController(
         val storeState = store.loadStore()
         val saved = storeState.activeProfile
         val diagEnabled = AppDiagnostics.isRemoteDiagEnabled(context)
+        val preferChat = store.loadPreferChatMode()
         _uiState.update {
             it.copy(
                 profiles = storeState.profiles,
@@ -180,6 +183,7 @@ class AppController(
                 selectedHostId = saved.preferredHostId.ifBlank { null },
                 remoteDiagEnabled = diagEnabled,
                 diagHostId = diagHostClient.hostId,
+                preferChatMode = preferChat,
             )
         }
 
@@ -607,22 +611,31 @@ class AppController(
         }
     }
 
+    private fun isChatCapablePane(pane: HerdrPane): Boolean {
+        val agent = pane.agent?.trim()?.lowercase().orEmpty()
+        return agent in setOf("agy", "antigravity", "antigravity-cli", "codex")
+    }
+
     fun openPane(pane: HerdrPane) {
         val host = _uiState.value.selectedHost ?: return
         val queued = _uiState.value.queuedSharedImages
+        val openInChat = _uiState.value.preferChatMode && isChatCapablePane(pane)
         lastPaneEtag = null
         lastChatEtag = null
         paneIdleStreak = 0
         _uiState.update {
             it.copy(
                 screen = Screen.PANE,
+                lastOpenedPaneId = pane.paneId,
                 queuedSharedImages = emptyList(),
                 paneViewer = PaneViewerState(
                     host = host,
                     pane = pane,
                     mode = PaneReadMode.LIVE,
                     historyLines = 200,
-                    loading = true,
+                    loading = !openInChat,
+                    chatMode = openInChat,
+                    chatLoading = openInChat,
                 ),
             )
         }
@@ -636,6 +649,7 @@ class AppController(
     }
 
     fun closePane() {
+        val hostId = _uiState.value.selectedHostId
         stopPanePolling()
         _uiState.update {
             it.copy(
@@ -643,7 +657,12 @@ class AppController(
                 paneViewer = null,
             )
         }
-        refreshSnapshotNow()
+        // Silent ETag refresh so returning to Workspaces never flickers or resets scroll position.
+        if (hostId != null) {
+            scope.launch(Dispatchers.IO) {
+                loadSnapshot(hostId, showSpinner = false)
+            }
+        }
     }
 
     fun clearQueuedSharedImages() {
@@ -663,12 +682,17 @@ class AppController(
     fun toggleChatMode() {
         val viewer = _uiState.value.paneViewer ?: return
         val nextChat = !viewer.chatMode
+        // Persist global chat preference whenever toggled on a chat-capable pane (or turning chat on).
+        if (nextChat || isChatCapablePane(viewer.pane)) {
+            store.savePreferChatMode(nextChat)
+        }
         lastPaneEtag = null
         lastChatEtag = null
         paneIdleStreak = 0
         _uiState.update { state ->
             val v = state.paneViewer ?: return@update state
             state.copy(
+                preferChatMode = if (nextChat || isChatCapablePane(v.pane)) nextChat else state.preferChatMode,
                 paneViewer = v.copy(
                     chatMode = nextChat,
                     chatLoading = nextChat && v.chatSnapshot == null,

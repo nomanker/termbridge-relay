@@ -19,7 +19,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -73,6 +75,7 @@ import java.net.URI
 @Composable
 fun WorkspacesScreen(
     state: AppUiState,
+    listState: LazyListState = rememberLazyListState(),
     onSelectProfile: (String) -> Unit,
     onSelectHost: (RemoteHost) -> Unit,
     onRefresh: () -> Unit,
@@ -397,6 +400,7 @@ fun WorkspacesScreen(
 
                 state.snapshot != null -> {
                     LazyColumn(
+                        state = listState,
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(14.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -420,6 +424,7 @@ fun WorkspacesScreen(
                         items(state.snapshot.workspaces, key = { it.workspaceId }) { workspace ->
                             WorkspaceCard(
                                 workspace = workspace,
+                                lastOpenedPaneId = state.lastOpenedPaneId,
                                 onOpenPane = onOpenPane,
                                 onRenameWorkspace = { renameWorkspaceTarget = workspace },
                                 onRequestDeleteWorkspace = { deleteWorkspaceTarget = workspace },
@@ -635,6 +640,7 @@ fun WorkspacesScreen(
 @Composable
 private fun WorkspaceCard(
     workspace: HerdrWorkspace,
+    lastOpenedPaneId: String?,
     onOpenPane: (HerdrPane) -> Unit,
     onRenameWorkspace: () -> Unit,
     onRequestDeleteWorkspace: () -> Unit,
@@ -742,7 +748,12 @@ private fun WorkspaceCard(
                         SwipeDeleteBackground(label = "关闭 Tab")
                     },
                 ) {
-                    Box(modifier = Modifier.background(HerdrColors.Surface)) {
+                    val isLastOpened = pane.paneId == lastOpenedPaneId
+                    Box(
+                        modifier = Modifier.background(
+                            if (isLastOpened) HerdrColors.Accent.copy(alpha = 0.08f) else HerdrColors.Surface
+                        )
+                    ) {
                         PaneRow(
                             pane = pane,
                             onClick = { onOpenPane(pane) },

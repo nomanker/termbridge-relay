@@ -13,6 +13,8 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import com.journeyapps.barcodescanner.ScanContract
@@ -73,6 +75,10 @@ class MainActivity : ComponentActivity() {
         setContent {
             TermBridgeHerdrTheme {
                 val uiState by controller.uiState.collectAsState()
+                val workspacesListState = rememberLazyListState()
+                LaunchedEffect(uiState.activeProfileId, uiState.selectedHostId) {
+                    workspacesListState.scrollToItem(0)
+                }
                 when (uiState.screen) {
                     Screen.PAIRING -> PairingScreen(
                         profiles = uiState.profiles,
@@ -108,6 +114,7 @@ class MainActivity : ComponentActivity() {
 
                     Screen.WORKSPACES -> WorkspacesScreen(
                         state = uiState,
+                        listState = workspacesListState,
                         onSelectProfile = { controller.switchProfile(it) },
                         onSelectHost = { controller.selectHost(it) },
                         onRefresh = { controller.refreshSnapshotNow() },
