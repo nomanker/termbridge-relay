@@ -50,6 +50,7 @@ enum class Screen {
     PAIRING,
     WORKSPACES,
     PANE,
+    DESKTOP,
 }
 
 enum class PaneReadMode {
@@ -213,6 +214,7 @@ class AppController(
         if (!foreground) {
             stopPanePolling()
             stopSnapshotPolling()
+            closeDesktop()
             return
         }
 
@@ -662,6 +664,23 @@ class AppController(
             scope.launch(Dispatchers.IO) {
                 loadSnapshot(hostId, showSpinner = false)
             }
+        }
+    }
+
+    fun openDesktop() {
+        if (_uiState.value.selectedHost == null) return
+        stopPanePolling()
+        _uiState.update {
+            it.copy(
+                screen = Screen.DESKTOP,
+                paneViewer = null,
+            )
+        }
+    }
+
+    fun closeDesktop() {
+        _uiState.update {
+            if (it.screen == Screen.DESKTOP) it.copy(screen = Screen.WORKSPACES) else it
         }
     }
 

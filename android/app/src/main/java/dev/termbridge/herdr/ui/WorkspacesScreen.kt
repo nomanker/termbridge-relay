@@ -29,6 +29,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DesktopMac
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
@@ -80,6 +81,7 @@ fun WorkspacesScreen(
     onSelectHost: (RemoteHost) -> Unit,
     onRefresh: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenDesktop: () -> Unit,
     onOpenPane: (HerdrPane) -> Unit,
     onCreateWorkspace: (label: String, cwd: String) -> Unit,
     onRenameWorkspace: (workspaceId: String, newLabel: String) -> Unit,
@@ -157,6 +159,13 @@ fun WorkspacesScreen(
                 }
             }
             if (state.selectedHost != null) {
+                IconButton(onClick = onOpenDesktop) {
+                    Icon(
+                        imageVector = Icons.Default.DesktopMac,
+                        contentDescription = "远程桌面",
+                        tint = HerdrColors.Green,
+                    )
+                }
                 IconButton(onClick = { showCreateWorkspaceDialog = true }) {
                     Icon(
                         imageVector = Icons.Default.Add,

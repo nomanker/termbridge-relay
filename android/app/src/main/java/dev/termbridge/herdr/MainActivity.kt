@@ -24,6 +24,7 @@ import dev.termbridge.herdr.data.PairingStore
 import dev.termbridge.herdr.ui.AppController
 import dev.termbridge.herdr.ui.PairingScreen
 import dev.termbridge.herdr.ui.PaneScreen
+import dev.termbridge.herdr.ui.RemoteDesktopScreen
 import dev.termbridge.herdr.ui.Screen
 import dev.termbridge.herdr.ui.TermBridgeHerdrTheme
 import dev.termbridge.herdr.ui.WorkspacesScreen
@@ -59,6 +60,7 @@ class MainActivity : ComponentActivity() {
                 override fun handleOnBackPressed() {
                     when (controller.uiState.value.screen) {
                         Screen.PANE -> controller.closePane()
+                        Screen.DESKTOP -> controller.closeDesktop()
                         Screen.PAIRING -> {
                             if (controller.uiState.value.config.isValid) {
                                 controller.closePairingScreenIfConfigured()
@@ -119,6 +121,7 @@ class MainActivity : ComponentActivity() {
                         onSelectHost = { controller.selectHost(it) },
                         onRefresh = { controller.refreshSnapshotNow() },
                         onOpenSettings = { controller.openPairingScreen() },
+                        onOpenDesktop = { controller.openDesktop() },
                         onOpenPane = { controller.openPane(it) },
                         onCreateWorkspace = { label, cwd -> controller.createWorkspace(label, cwd) },
                         onRenameWorkspace = { id, label -> controller.renameWorkspace(id, label) },
@@ -168,6 +171,19 @@ class MainActivity : ComponentActivity() {
                             )
                         } else {
                             controller.closePane()
+                        }
+                    }
+
+                    Screen.DESKTOP -> {
+                        val host = uiState.selectedHost
+                        if (host != null) {
+                            RemoteDesktopScreen(
+                                config = uiState.config,
+                                host = host,
+                                onBack = { controller.closeDesktop() },
+                            )
+                        } else {
+                            controller.closeDesktop()
                         }
                     }
                 }
