@@ -1,0 +1,728 @@
+import Combine
+import Foundation
+import Network
+import SwiftUI
+import UIKit
+
+enum AppScreen {
+    case pairing
+    case workspaces
+    case pane
+}
+
+enum PaneReadMode {
+    case live
+    case history
+}
+
+enum AttachmentStatus {
+    case uploading
+    case ready
+    case failed
+}
+
+struct PendingAttachment: Identifiable {
+    let id = UUID()
+    let displayName: String
+    let thumbnail: UIImage?
+    var status: AttachmentStatus = .uploading
+    var remotePath: String? = nil
+    var error: String? = nil
+    var encodedBytes: Data? = nil
+    var mime: String = "image/jpeg"
+}
+
+enum RemoteDownloadState {
+    case downloading(Double?)
+    case done(URL, String)
+    case failed(String)
+}
+
+struct PaneViewerState {
+    let host: RemoteHost
+    var pane: HerdrPane
+    var mode: PaneReadMode = .live
+    var historyLines: Int = 300
+    var compactMobile: Bool = true
+    var mobileDocument = MobilePaneDocument(blocks: [])
+    var detectedFiles: [DetectedFile] = []
+    var downloads: [String: RemoteDownloadState] = [:]
+    var rawAttributed = AttributedString("")
+    var rawText: String = ""
+    var revision: Int64 = -1
+    var loading: Bool = true
+    var sending: Bool = false
+    var error: String? = nil
+    var wrapLines: Bool = true
+    var fontSize: CGFloat = 13.0
+    var attachments: [PendingAttachment] = []
+}
+
+@MainActor
+final class AppController: ObservableObject {
+    @Published var screen: AppScreen = .pairing
+    @Published var config: PairingConfig = PairingConfig()
+    @Published var discovery = RelayDiscoveryState()
+    @Published var selectedHostId: String? = nil
+    @Published var snapshot: HerdrSnapshot? = nil
+    @Published var snapshotLoading: Bool = false
+    @Published var snapshotError: String? = nil
+    @Published var paneViewer: PaneViewerState? = nil
+    @Published var remoteDiagEnabled: Bool = true
+    @Published var latestReleaseTag: String? = nil
+    @Published var latestReleaseURL: URL? = nil
+
+    private let discoveryClient = RelayDiscoveryClient()
+    private let diagHostClient = PhoneDiagHostClient()
+    private var activeTunnel: HerdrTunnelClient?
+    private var snapshotPollTask: Task<Void, Never>?
+    private var panePollTask: Task<Void, Never>?
+    private var cancellables = Set<AnyCancellable>()
+    private let pathMonitor = NWPathMonitor()
+    private var lastPathSummary: String? = nil
+    private var inForeground: Bool = true
+
+    var diagHostId: String { diagHostClient.hostId }
+
+    var herdrHosts: [RemoteHost] {
+        discovery.hosts.filter { $0.isHerdrTunnel }
+    }
+
+    var selectedHost: RemoteHost? {
+        discovery.hosts.first { $0.hostId == selectedHostId }
+    }
+
+    static var appVersion: String {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.9.0"
+    }
+
+    init() {
+        let saved = PairingStore.load()
+        self.config = saved
+        self.screen = saved.isValid ? .workspaces : .pairing
+        self.selectedHostId = saved.preferredHostId.isEmpty ? nil : saved.preferredHostId
+        self.remoteDiagEnabled = AppDiagnostics.shared.isRemoteDiagEnabled
+
+        AppDiagnostics.shared.configure { [weak self] in
+            guard let self else { return [:] }
+            return [
+                "screen": "\(self.screen)",
+                "inForeground": self.inForeground,
+                "connectionState": "\(self.discovery.connectionState)",
+                "relayName": self.discovery.relayName,
+                "onlineHosts": self.discovery.hosts.count,
+                "selectedHostId": self.selectedHostId ?? "",
+                "activePaneId": self.paneViewer?.pane.paneId ?? "",
+                "diagHostId": self.diagHostClient.hostId,
+                "lastDiscoveryError": self.discovery.error ?? "",
+                "lastPaneError": self.paneViewer?.error ?? "",
+            ]
+        }
+        AppDiagnostics.shared.info("APP", "initialized v\(Self.appVersion) (\(UIDevice.current.model) iOS \(UIDevice.current.systemVersion))")
+
+        discoveryClient.$state
+            .receive(on: RunLoop.main)
+            .sink { [weak self] disc in
+                self?.handleDiscoveryUpdate(disc)
+            }
+            .store(in: &cancellables)
+
+        startNetworkMonitor()
+
+        if saved.isValid {
+            discoveryClient.connect(config: saved)
+            diagHostClient.configure(config: saved, enabled: remoteDiagEnabled)
+            startSnapshotPolling()
+        }
+        checkGitHubRelease(silent: true)
+    }
+
+    func applyConfig(_ newConfig: PairingConfig) {
+        let cleaned = PairingConfig(
+            relayUrl: newConfig.relayUrl.trimmingCharacters(in: .whitespacesAndNewlines),
+            secret: newConfig.secret.trimmingCharacters(in: .whitespacesAndNewlines),
+            tlsPin: newConfig.normalizedPin,
+            preferredHostId: newConfig.preferredHostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        PairingStore.save(cleaned)
+        closeActiveTunnel()
+        stopPanePolling()
+        config = cleaned
+        screen = .workspaces
+        selectedHostId = cleaned.preferredHostId.isEmpty ? nil : cleaned.preferredHostId
+        snapshot = nil
+        snapshotError = nil
+        paneViewer = nil
+
+        discoveryClient.connect(config: cleaned)
+        diagHostClient.configure(config: cleaned, enabled: remoteDiagEnabled)
+        startSnapshotPolling()
+    }
+
+    func openPairing() {
+        stopPanePolling()
+        screen = .pairing
+    }
+
+    func closePairingIfConfigured() {
+        if config.isValid {
+            screen = .workspaces
+            startSnapshotPolling()
+        }
+    }
+
+    func disconnectAndReset() {
+        PairingStore.clear()
+        stopSnapshotPolling()
+        stopPanePolling()
+        closeActiveTunnel()
+        diagHostClient.stop()
+        discoveryClient.disconnect()
+        config = PairingConfig()
+        selectedHostId = nil
+        snapshot = nil
+        snapshotError = nil
+        paneViewer = nil
+        screen = .pairing
+    }
+
+    func setRemoteDiagEnabled(_ enabled: Bool) {
+        remoteDiagEnabled = enabled
+        AppDiagnostics.shared.isRemoteDiagEnabled = enabled
+        diagHostClient.configure(config: config, enabled: enabled)
+    }
+
+    func onScenePhaseChanged(_ active: Bool) {
+        inForeground = active
+        AppDiagnostics.shared.info("LIFE", active ? "app foreground" : "app background")
+        if !active {
+            stopPanePolling()
+            stopSnapshotPolling()
+            return
+        }
+        guard config.isValid else { return }
+        discoveryClient.reconnectNowIfNeeded(reason: "foreground")
+        diagHostClient.ensureConnectedNow()
+        startSnapshotPolling()
+        if screen == .pane, let viewer = paneViewer {
+            if viewer.mode == .live {
+                startPanePolling(hostId: viewer.host.hostId, paneId: viewer.pane.paneId)
+            }
+        } else if selectedHostId != nil {
+            refreshSnapshotNow()
+        }
+    }
+
+    func selectHost(_ host: RemoteHost) {
+        guard host.isHerdrTunnel else { return }
+        if selectedHostId == host.hostId && snapshot != nullSnapshotCheck() {
+            refreshSnapshotNow()
+            return
+        }
+        closeActiveTunnel()
+        selectedHostId = host.hostId
+        snapshot = nil
+        snapshotError = nil
+        snapshotLoading = true
+        refreshSnapshotNow()
+    }
+
+    private func nullSnapshotCheck() -> HerdrSnapshot? { nil }
+
+    func refreshSnapshotNow() {
+        guard let hostId = selectedHostId else { return }
+        Task { await loadSnapshot(hostId: hostId, showSpinner: true) }
+    }
+
+    func openPane(_ pane: HerdrPane) {
+        guard let host = selectedHost else { return }
+        screen = .pane
+        paneViewer = PaneViewerState(host: host, pane: pane)
+        startPanePolling(hostId: host.hostId, paneId: pane.paneId)
+    }
+
+    func closePane() {
+        stopPanePolling()
+        paneViewer = nil
+        screen = .workspaces
+        refreshSnapshotNow()
+    }
+
+    func toggleCompactMobile() {
+        paneViewer?.compactMobile.toggle()
+    }
+
+    func toggleWrapLines() {
+        paneViewer?.wrapLines.toggle()
+    }
+
+    func adjustFontSize(_ delta: CGFloat) {
+        guard var v = paneViewer else { return }
+        v.fontSize = min(20, max(9.5, v.fontSize + delta))
+        paneViewer = v
+    }
+
+    func togglePaneMode() {
+        guard var v = paneViewer else { return }
+        v.mode = (v.mode == .live) ? .history : .live
+        v.historyLines = (v.mode == .history) ? max(v.historyLines, 800) : 300
+        v.loading = true
+        v.error = nil
+        paneViewer = v
+        if v.mode == .history {
+            stopPanePolling()
+            Task { await fetchPaneOnce(hostId: v.host.hostId, paneId: v.pane.paneId, mode: .history, lines: v.historyLines) }
+        } else {
+            startPanePolling(hostId: v.host.hostId, paneId: v.pane.paneId)
+        }
+    }
+
+    func loadMoreHistory() {
+        guard var v = paneViewer else { return }
+        let next = v.historyLines < 800 ? 800 : (v.historyLines < 1600 ? 1600 : 3000)
+        v.mode = .history
+        v.historyLines = next
+        v.loading = true
+        v.error = nil
+        paneViewer = v
+        stopPanePolling()
+        Task { await fetchPaneOnce(hostId: v.host.hostId, paneId: v.pane.paneId, mode: .history, lines: next) }
+    }
+
+    func refreshPaneNow() {
+        guard let v = paneViewer else { return }
+        Task { await fetchPaneOnce(hostId: v.host.hostId, paneId: v.pane.paneId, mode: v.mode, lines: v.historyLines) }
+    }
+
+    // MARK: - Messaging & Keys
+
+    func sendComposerMessage(_ text: String, pressEnter: Bool = true) {
+        guard let v = paneViewer else { return }
+        let uploading = v.attachments.filter { $0.status == .uploading }.count
+        if uploading > 0 {
+            paneViewer?.error = "还有 \(uploading) 张图片正在上传，请稍候 1 秒"
+            return
+        }
+
+        let ready = v.attachments.filter { $0.status == .ready && !($0.remotePath ?? "").isEmpty }
+        let pathsPart = ready.compactMap(\.remotePath).joined(separator: " ")
+        let finalPayload: String
+        if !pathsPart.isEmpty && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            finalPayload = "\(pathsPart) \(text)"
+        } else if !pathsPart.isEmpty {
+            finalPayload = pathsPart
+        } else {
+            finalPayload = text
+        }
+
+        let sentIds = Set(ready.map(\.id))
+        paneViewer?.sending = true
+        paneViewer?.error = nil
+        paneViewer?.attachments.removeAll { sentIds.contains($0.id) }
+
+        let hostId = v.host.hostId
+        let paneId = v.pane.paneId
+        let mode = v.mode
+        let lines = v.historyLines
+
+        Task {
+            do {
+                let tunnel = await getOrCreateTunnel(hostId: hostId)
+                try await tunnel.sendText(paneId: paneId, text: finalPayload, pressEnter: pressEnter)
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                await fetchPaneOnce(hostId: hostId, paneId: paneId, mode: mode, lines: lines)
+            } catch {
+                closeActiveTunnel()
+                paneViewer?.error = error.localizedDescription
+            }
+            paneViewer?.sending = false
+        }
+    }
+
+    func sendKey(_ key: String) {
+        guard let v = paneViewer else { return }
+        paneViewer?.sending = true
+        paneViewer?.error = nil
+        let hostId = v.host.hostId
+        let paneId = v.pane.paneId
+        let mode = v.mode
+        let lines = v.historyLines
+        Task {
+            do {
+                let tunnel = await getOrCreateTunnel(hostId: hostId)
+                try await tunnel.sendKeys(paneId: paneId, keys: [key])
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                await fetchPaneOnce(hostId: hostId, paneId: paneId, mode: mode, lines: lines)
+            } catch {
+                closeActiveTunnel()
+                paneViewer?.error = error.localizedDescription
+            }
+            paneViewer?.sending = false
+        }
+    }
+
+    // MARK: - Image Attachments (Auto-compress + Auto-retry + Tap-to-retry)
+
+    func attachImage(_ image: UIImage, name: String = "photo.jpg") {
+        guard let v = paneViewer else { return }
+        let (data, mime) = encodeImage(image)
+        guard !data.isEmpty else {
+            paneViewer?.error = "无法编码所选图片"
+            return
+        }
+        let thumb = scaleImage(image, maxDimension: 160)
+        let att = PendingAttachment(
+            displayName: name,
+            thumbnail: thumb,
+            status: .uploading,
+            encodedBytes: data,
+            mime: mime
+        )
+        paneViewer?.attachments.append(att)
+        if (paneViewer?.attachments.count ?? 0) > 6 {
+            paneViewer?.attachments.removeFirst()
+        }
+        paneViewer?.error = nil
+        runAttachmentUpload(hostId: v.host.hostId, attachmentId: att.id, bytes: data, mime: mime, name: name)
+    }
+
+    func removeAttachment(_ id: UUID) {
+        paneViewer?.attachments.removeAll { $0.id == id }
+    }
+
+    func retryAttachment(_ id: UUID) {
+        guard let v = paneViewer,
+              let att = v.attachments.first(where: { $0.id == id }),
+              let bytes = att.encodedBytes else { return }
+        updateAttachment(id) { $0.status = .uploading; $0.error = nil }
+        paneViewer?.error = nil
+        runAttachmentUpload(hostId: v.host.hostId, attachmentId: id, bytes: bytes, mime: att.mime, name: att.displayName)
+    }
+
+    private func runAttachmentUpload(hostId: String, attachmentId: UUID, bytes: Data, mime: String, name: String) {
+        Task {
+            var lastErr: Error?
+            for attempt in 0...1 {
+                do {
+                    let tunnel = await getOrCreateTunnel(hostId: hostId)
+                    let path = try await tunnel.uploadImage(bytes: bytes, mime: mime, name: name)
+                    updateAttachment(attachmentId) {
+                        $0.status = .ready
+                        $0.remotePath = path
+                        $0.error = nil
+                        $0.encodedBytes = nil
+                    }
+                    return
+                } catch {
+                    lastErr = error
+                    closeActiveTunnel()
+                    if attempt == 0 {
+                        try? await Task.sleep(nanoseconds: 450_000_000)
+                    }
+                }
+            }
+            let msg = lastErr?.localizedDescription ?? "上传失败"
+            updateAttachment(attachmentId) {
+                $0.status = .failed
+                $0.error = msg
+            }
+            paneViewer?.error = "图片上传失败（点红色缩略图可重试）: \(msg)"
+        }
+    }
+
+    private func updateAttachment(_ id: UUID, mutate: (inout PendingAttachment) -> Void) {
+        guard var v = paneViewer, let idx = v.attachments.firstIndex(where: { $0.id == id }) else { return }
+        mutate(&v.attachments[idx])
+        paneViewer = v
+    }
+
+    // MARK: - Remote File Download
+
+    func downloadRemoteFile(_ remotePath: String) {
+        guard let v = paneViewer else { return }
+        let cleaned = remotePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        if case .downloading = v.downloads[cleaned] { return }
+
+        let hostId = v.host.hostId
+        paneViewer?.downloads[cleaned] = .downloading(nil)
+
+        Task {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("tb-downloads", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let tmpURL = dir.appendingPathComponent("dl-\(UUID().uuidString.prefix(8)).tmp")
+
+            var lastErr: Error?
+            for attempt in 0...1 {
+                do {
+                    let tunnel = await getOrCreateTunnel(hostId: hostId)
+                    let meta = try await tunnel.downloadFile(remotePath: cleaned, destURL: tmpURL) { [weak self] rec, tot in
+                        let prog = tot > 0 ? min(1.0, max(0.0, Double(rec) / Double(tot))) : nil
+                        Task { @MainActor [weak self] in
+                            self?.paneViewer?.downloads[cleaned] = .downloading(prog)
+                        }
+                    }
+                    let safeName = meta.name.replacingOccurrences(of: #"[/\\:*?"<>|]"#, with: "_", options: .regularExpression)
+                    let finalURL = dir.appendingPathComponent(safeName.isEmpty ? "download.bin" : safeName)
+                    try? FileManager.default.removeItem(at: finalURL)
+                    try FileManager.default.moveItem(at: tmpURL, to: finalURL)
+                    paneViewer?.downloads[cleaned] = .done(finalURL, meta.name)
+                    return
+                } catch {
+                    lastErr = error
+                    try? FileManager.default.removeItem(at: tmpURL)
+                    closeActiveTunnel()
+                    if attempt == 0 {
+                        try? await Task.sleep(nanoseconds: 400_000_000)
+                    }
+                }
+            }
+            paneViewer?.downloads[cleaned] = .failed(lastErr?.localizedDescription ?? "下载失败")
+        }
+    }
+
+    // MARK: - Update Check (GitHub Releases)
+
+    func checkGitHubRelease(silent: Bool) {
+        Task {
+            guard let url = URL(string: "https://api.github.com/repos/nomanker/termbridge-relay/releases/latest") else { return }
+            var req = URLRequest(url: url)
+            req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            req.setValue("TermBridgeHerdr-iOS/\(Self.appVersion)", forHTTPHeaderField: "User-Agent")
+            req.timeoutInterval = 12
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                      let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let tag = json["tag_name"] as? String else { return }
+                let remoteVer = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+                if Self.isNewer(remote: remoteVer, current: Self.appVersion) {
+                    latestReleaseTag = tag
+                    latestReleaseURL = (json["html_url"] as? String).flatMap(URL.init(string:))
+                } else if !silent {
+                    latestReleaseTag = nil
+                }
+            } catch {
+                // ignore silently
+            }
+        }
+    }
+
+    // MARK: - Polling & Discovery
+
+    private func handleDiscoveryUpdate(_ disc: RelayDiscoveryState) {
+        let prevSelected = selectedHostId
+        let prevSnap = snapshot
+        discovery = disc
+
+        let herdr = disc.hosts.filter(\.isHerdrTunnel)
+        let stillOnline = prevSelected != nil && herdr.contains { $0.hostId == prevSelected }
+
+        let nextSelected: String?
+        if stillOnline {
+            nextSelected = prevSelected
+        } else if !herdr.isEmpty {
+            let pref = config.preferredHostId
+            nextSelected = herdr.first { $0.hostId == pref }?.hostId ?? herdr.first?.hostId
+        } else {
+            nextSelected = nil
+        }
+
+        let hostChanged = nextSelected != prevSelected
+        if hostChanged {
+            closeActiveTunnel()
+            selectedHostId = nextSelected
+            snapshot = nil
+            snapshotError = nil
+        }
+
+        if let hostId = nextSelected, (hostChanged || prevSnap == nil) {
+            Task { await loadSnapshot(hostId: hostId, showSpinner: prevSnap == nil) }
+        }
+    }
+
+    private func startSnapshotPolling() {
+        snapshotPollTask?.cancel()
+        snapshotPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                guard !Task.isCancelled, let self else { break }
+                if self.screen == .workspaces,
+                   self.discovery.connectionState == .connected,
+                   let hostId = self.selectedHostId {
+                    await self.loadSnapshot(hostId: hostId, showSpinner: false)
+                }
+            }
+        }
+    }
+
+    private func stopSnapshotPolling() {
+        snapshotPollTask?.cancel()
+        snapshotPollTask = nil
+    }
+
+    private func startPanePolling(hostId: String, paneId: String) {
+        panePollTask?.cancel()
+        panePollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { break }
+                let lines = self.paneViewer?.historyLines ?? 300
+                await self.fetchPaneOnce(hostId: hostId, paneId: paneId, mode: .live, lines: lines)
+                try? await Task.sleep(nanoseconds: 550_000_000)
+            }
+        }
+    }
+
+    private func stopPanePolling() {
+        panePollTask?.cancel()
+        panePollTask = nil
+    }
+
+    private func loadSnapshot(hostId: String, showSpinner: Bool) async {
+        if showSpinner {
+            snapshotLoading = true
+            snapshotError = nil
+        }
+        do {
+            let tunnel = await getOrCreateTunnel(hostId: hostId)
+            let snap = try await tunnel.snapshot()
+            guard selectedHostId == hostId else { return }
+            snapshot = snap
+            snapshotLoading = false
+            snapshotError = nil
+            if var v = paneViewer,
+               let fresh = snap.workspaces.flatMap(\.panes).first(where: { $0.paneId == v.pane.paneId }) {
+                v.pane = fresh
+                paneViewer = v
+            }
+        } catch {
+            closeActiveTunnel()
+            guard selectedHostId == hostId else { return }
+            snapshotLoading = false
+            snapshotError = error.localizedDescription
+        }
+    }
+
+    private func fetchPaneOnce(hostId: String, paneId: String, mode: PaneReadMode, lines: Int) async {
+        do {
+            let tunnel = await getOrCreateTunnel(hostId: hostId)
+            let result: PaneReadResult
+            if mode == .live {
+                if let ansi = try? await tunnel.readRecentAnsi(paneId: paneId, lines: lines) {
+                    result = ansi
+                } else {
+                    result = try await tunnel.readVisible(paneId: paneId)
+                }
+            } else {
+                result = try await tunnel.readRecent(paneId: paneId, lines: lines)
+            }
+
+            let cleaned = AnsiParser.trimTrailingBlankLines(result.text)
+            guard var current = paneViewer,
+                  current.pane.paneId == paneId,
+                  current.mode == mode else { return }
+
+            if cleaned == current.rawText && result.revision == current.revision && !current.loading {
+                return
+            }
+
+            let rawParsed = FilePathDetector.attachLinks(to: AnsiParser.parse(cleaned))
+            let mobileDoc = MobilePaneFormatter.format(cleaned)
+            let detected = FilePathDetector.detect(cleaned)
+
+            current.rawAttributed = rawParsed
+            current.mobileDocument = mobileDoc
+            current.detectedFiles = detected
+            current.rawText = cleaned
+            current.revision = result.revision
+            current.loading = false
+            current.error = nil
+            paneViewer = current
+        } catch {
+            closeActiveTunnel()
+            guard paneViewer?.pane.paneId == paneId else { return }
+            paneViewer?.loading = false
+            paneViewer?.error = error.localizedDescription
+        }
+    }
+
+    private func getOrCreateTunnel(hostId: String) async -> HerdrTunnelClient {
+        if let existing = activeTunnel, existing.hostId == hostId, await !existing.isClosed {
+            return existing
+        }
+        closeActiveTunnel()
+        let tunnel = HerdrTunnelClient(config: config, hostId: hostId)
+        activeTunnel = tunnel
+        return tunnel
+    }
+
+    private func closeActiveTunnel() {
+        let old = activeTunnel
+        activeTunnel = nil
+        if let old {
+            Task { await old.close() }
+        }
+    }
+
+    private func startNetworkMonitor() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let summary = "\(path.status)-\(path.usesInterfaceType(.wifi))-\(path.usesInterfaceType(.cellular))"
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.lastPathSummary == nil {
+                    self.lastPathSummary = summary
+                    return
+                }
+                if self.lastPathSummary != summary {
+                    self.lastPathSummary = summary
+                    if path.status == .satisfied && self.inForeground && self.config.isValid {
+                        AppDiagnostics.shared.info("NET", "network switched -> \(summary)")
+                        self.discoveryClient.reconnectNowIfNeeded(reason: "network switch", force: true)
+                        self.diagHostClient.ensureConnectedNow()
+                        self.closeActiveTunnel()
+                        if self.screen == .pane {
+                            self.refreshPaneNow()
+                        } else if self.selectedHostId != nil {
+                            self.refreshSnapshotNow()
+                        }
+                    }
+                }
+            }
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "dev.termbridge.herdr.netmon"))
+    }
+
+    private func encodeImage(_ image: UIImage) -> (Data, String) {
+        let resized = scaleImage(image, maxDimension: 2048)
+        if let jpg = resized.jpegData(compressionQuality: 0.88) {
+            return (jpg, "image/jpeg")
+        }
+        if let png = resized.pngData() {
+            return (png, "image/png")
+        }
+        return (Data(), "image/jpeg")
+    }
+
+    private func scaleImage(_ image: UIImage, maxDimension: CGFloat) -> UIImage {
+        let size = image.size
+        let longest = max(size.width, size.height)
+        guard longest > maxDimension else { return image }
+        let ratio = maxDimension / longest
+        let target = CGSize(width: max(1, (size.width * ratio).rounded()), height: max(1, (size.height * ratio).rounded()))
+        let renderer = UIGraphicsImageRenderer(size: target)
+        return renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+    }
+
+    private static func isNewer(remote: String, current: String) -> Bool {
+        let r = remote.split(separator: ".").map { Int($0) ?? 0 }
+        let c = current.split(separator: ".").map { Int($0) ?? 0 }
+        for i in 0..<max(r.count, c.count) {
+            let rv = i < r.count ? r[i] : 0
+            let cv = i < c.count ? c[i] : 0
+            if rv != cv { return rv > cv }
+        }
+        return false
+    }
+}

@@ -17,6 +17,10 @@ erl_crash.dump
 /android/build/
 /android/app/build/
 /android/local.properties
+/ios/.build/
+/ios/.swiftpm/
+/ios/build/
+/ios/*.xcodeproj/
 .DS_Store
 
 

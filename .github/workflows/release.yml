@@ -64,12 +64,22 @@ jobs:
           export VERSION="${VERSION#v}"
           ./macos/scripts/build-app.sh
 
+      - name: Build iOS unsigned IPA (.ipa)
+        if: matrix.platform == 'macos'
+        env:
+          VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          export VERSION="${VERSION#v}"
+          brew install xcodegen
+          ./ios/scripts/build-ipa.sh
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.platform }}-${{ matrix.arch }}
           path: |
             dist/*.tar.gz
             dist/*.zip
+            dist/*.ipa
 
   build-android:
     runs-on: ubuntu-24.04
@@ -124,7 +134,7 @@ jobs:
 
       - name: Generate SHA256SUMS
         working-directory: artifacts
-        run: sha256sum *.tar.gz *.zip *.apk > SHA256SUMS.txt
+        run: sha256sum *.tar.gz *.zip *.apk *.ipa > SHA256SUMS.txt
 
       - name: Determine release tag
         id: tag
@@ -144,6 +154,7 @@ jobs:
             artifacts/*.tar.gz
             artifacts/*.zip
             artifacts/*.apk
+            artifacts/*.ipa
             artifacts/SHA256SUMS.txt
             deploy/termbridge-relay.service
             deploy/termbridge-relay.env.example

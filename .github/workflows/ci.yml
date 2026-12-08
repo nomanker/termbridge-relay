@@ -43,3 +43,17 @@ jobs:
       - name: Run Android unit tests, lint, and assemble debug APK
         working-directory: android
         run: ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon
+
+  ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run HerdrCore Swift unit tests
+        working-directory: ios
+        run: swift test
+
+      - name: Install XcodeGen and verify iOS ARM64 build
+        run: |
+          brew install xcodegen
+          ./ios/scripts/build-ipa.sh
