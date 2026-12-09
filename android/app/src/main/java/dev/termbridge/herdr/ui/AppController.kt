@@ -7,12 +7,16 @@ import androidx.compose.ui.text.AnnotatedString
 import dev.termbridge.herdr.data.AndroidUpdateState
 import dev.termbridge.herdr.data.AppDiagnostics
 import dev.termbridge.herdr.data.AppUpdater
+import dev.termbridge.herdr.data.CachedHostSnapshot
 import dev.termbridge.herdr.data.EncodedImage
 import dev.termbridge.herdr.data.FileDownloader
 import dev.termbridge.herdr.data.ImageEncoder
+import dev.termbridge.herdr.data.OrbDockState
 import dev.termbridge.herdr.data.PairingConfig
 import dev.termbridge.herdr.data.PairingStore
 import dev.termbridge.herdr.data.ProfileStoreState
+import dev.termbridge.herdr.data.QuickSwitchStore
+import dev.termbridge.herdr.data.RecentTabEntry
 import dev.termbridge.herdr.data.SavedRemoteFile
 import dev.termbridge.herdr.herdr.AgentChatSnapshot
 import dev.termbridge.herdr.herdr.AnsiParser
@@ -130,6 +134,10 @@ data class AppUiState(
     val diagHostId: String = "",
     val preferChatMode: Boolean = false,
     val lastOpenedPaneId: String? = null,
+    val cachedHostSnapshots: Map<String, CachedHostSnapshot> = emptyMap(),
+    val recentTabs: List<RecentTabEntry> = emptyList(),
+    val orbDockState: OrbDockState = OrbDockState(),
+    val previewingProfileIds: Set<String> = emptySet(),
 ) {
     val herdrHosts: List<RemoteHost>
         get() = discovery.hosts.filter { it.isHerdrTunnel }
@@ -144,6 +152,7 @@ class AppController(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val discoveryClient = RelayDiscoveryClient()
+    private val quickSwitchStore = QuickSwitchStore(context)
     private val rpcLock = Mutex()
 
     private val _uiState = MutableStateFlow(AppUiState())
@@ -182,6 +191,9 @@ class AppController(
         val phoneUseEnabled = PhoneUseStore.isEnabled(context)
         val phoneUseActive = PhoneUseAccessibilityService.isRunning()
         val preferChat = store.loadPreferChatMode()
+        val cachedSnaps = quickSwitchStore.loadSnapshots()
+        val recentTabs = quickSwitchStore.loadRecentTabs()
+        val dockState = quickSwitchStore.loadDockState()
         _uiState.update {
             it.copy(
                 profiles = storeState.profiles,
@@ -194,6 +206,9 @@ class AppController(
                 phoneUseAccessibilityActive = phoneUseActive,
                 diagHostId = PhoneReverseHostManager.hostId,
                 preferChatMode = preferChat,
+                cachedHostSnapshots = cachedSnaps,
+                recentTabs = recentTabs,
+                orbDockState = dockState,
             )
         }
 
@@ -659,12 +674,14 @@ class AppController(
     }
 
     fun openPane(pane: HerdrPane) {
-        val host = _uiState.value.selectedHost ?: return
-        val queued = _uiState.value.queuedSharedImages
-        val openInChat = _uiState.value.preferChatMode && isChatCapablePane(pane)
+        val state = _uiState.value
+        val host = state.selectedHost ?: return
+        val queued = state.queuedSharedImages
+        val openInChat = state.preferChatMode && isChatCapablePane(pane)
         lastPaneEtag = null
         lastChatEtag = null
         paneIdleStreak = 0
+        recordRecentTab(state.config, host, pane)
         _uiState.update {
             it.copy(
                 screen = Screen.PANE,
@@ -688,6 +705,186 @@ class AppController(
                 uploadEncodedImageToCurrentPane(host.hostId, encoded)
             }
         }
+    }
+
+    fun updateOrbDockState(dockState: OrbDockState) {
+        quickSwitchStore.saveDockState(dockState)
+        _uiState.update { it.copy(orbDockState = dockState) }
+    }
+
+    /**
+     * Refreshes another environment's live Host -> Workspace -> Tab catalog in the
+     * background without disconnecting the currently active profile or Tab.
+     */
+    fun refreshProfilePreview(profileId: String, force: Boolean = false) {
+        val state = _uiState.value
+        if (profileId == state.activeProfileId) {
+            if (force && state.selectedHostId != null) {
+                scope.launch(Dispatchers.IO) {
+                    loadSnapshot(state.selectedHostId, showSpinner = false)
+                }
+            }
+            return
+        }
+        val targetProfile = state.profiles.firstOrNull { it.id == profileId } ?: return
+        if (!targetProfile.isValid) return
+        if (profileId in state.previewingProfileIds) return
+
+        val newestCached = state.cachedHostSnapshots.values
+            .filter { it.profileId == profileId }
+            .maxOfOrNull { it.updatedAtMs } ?: 0L
+        if (!force && newestCached > 0L && (System.currentTimeMillis() - newestCached) < 20_000L) {
+            return
+        }
+
+        _uiState.update { it.copy(previewingProfileIds = it.previewingProfileIds + profileId) }
+        scope.launch(Dispatchers.IO) {
+            try {
+                val hosts = RelayDiscoveryClient.fetchHostsOnce(targetProfile, timeoutMs = 5_000L)
+                for (host in hosts.take(3)) {
+                    val tunnel = HerdrTunnelClient(config = targetProfile, hostId = host.hostId)
+                    val rpc = HerdrRpcClient(tunnel)
+                    try {
+                        val snap = rpc.snapshot()
+                        cacheHostSnapshot(profileId, host.hostId, host.name, snap)
+                    } catch (_: Exception) {
+                        // Ignore unreachable host during background preview
+                    } finally {
+                        rpc.close()
+                    }
+                }
+            } catch (_: Exception) {
+                // Keep cached entries on transient network errors
+            } finally {
+                _uiState.update { it.copy(previewingProfileIds = it.previewingProfileIds - profileId) }
+            }
+        }
+    }
+
+    /**
+     * Jumps directly from any screen/tab into any Workspace Tab across any environment
+     * (Profile + Host + Pane) without stepping back through the Workspaces screen.
+     */
+    fun jumpToTab(
+        profileId: String,
+        hostId: String,
+        hostName: String,
+        pane: HerdrPane,
+    ) {
+        val state = _uiState.value
+        val targetHost = RemoteHost(hostId = hostId, name = hostName.ifBlank { hostId })
+        val openInChat = state.preferChatMode && isChatCapablePane(pane)
+
+        // Case 1: Same profile & same host -> instant jump
+        if (profileId == state.activeProfileId && hostId == state.selectedHostId) {
+            val freshPane = state.snapshot?.workspaces
+                ?.flatMap { it.panes }
+                ?.firstOrNull { it.paneId == pane.paneId }
+                ?: pane
+            if (state.selectedHost != null) {
+                openPane(freshPane)
+                return
+            }
+        }
+
+        val targetProfile = state.profiles.firstOrNull { it.id == profileId } ?: return
+        if (!targetProfile.isValid) return
+
+        val switchingProfile = profileId != state.activeProfileId
+        lastPaneEtag = null
+        lastChatEtag = null
+        lastSnapshotEtag = null
+        paneIdleStreak = 0
+        stopPanePolling()
+        closeActiveRpc()
+
+        val cachedSnap = state.cachedHostSnapshots[CachedHostSnapshot.keyOf(profileId, hostId)]
+            ?.let { HerdrSnapshot(protocol = 1, workspaces = it.workspaces) }
+
+        if (switchingProfile) {
+            EndpointResolver.invalidateAll()
+            stopSnapshotPolling()
+            PhoneReverseHostManager.stop()
+            discoveryClient.disconnect()
+            val nextStore = ProfileStoreState(profiles = state.profiles, activeProfileId = targetProfile.id)
+            store.saveStore(nextStore)
+        }
+
+        recordRecentTab(targetProfile, targetHost, pane)
+
+        _uiState.update { s ->
+            s.copy(
+                activeProfileId = targetProfile.id,
+                config = targetProfile,
+                screen = Screen.PANE,
+                selectedHostId = hostId,
+                snapshot = if (switchingProfile) cachedSnap else (cachedSnap ?: s.snapshot),
+                snapshotError = null,
+                snapshotLoading = false,
+                lastOpenedPaneId = pane.paneId,
+                queuedSharedImages = emptyList(),
+                paneViewer = PaneViewerState(
+                    host = targetHost,
+                    pane = pane,
+                    mode = PaneReadMode.LIVE,
+                    historyLines = 200,
+                    loading = !openInChat,
+                    chatMode = openInChat,
+                    chatLoading = openInChat,
+                ),
+            )
+        }
+
+        if (switchingProfile) {
+            discoveryClient.connect(targetProfile)
+            PhoneRemoteControlService.sync(context)
+            startSnapshotPolling()
+        }
+
+        startPanePolling(hostId, pane.paneId)
+        refreshPaneWidthStatus(hostId, pane.paneId)
+        scope.launch(Dispatchers.IO) {
+            loadSnapshot(hostId, showSpinner = false)
+        }
+    }
+
+    private fun recordRecentTab(profile: PairingConfig, host: RemoteHost, pane: HerdrPane) {
+        val entry = RecentTabEntry(
+            profileId = profile.id,
+            profileName = profile.displayProfileName,
+            hostId = host.hostId,
+            hostName = host.name,
+            workspaceId = pane.workspaceId,
+            workspaceLabel = pane.workspaceLabel,
+            paneId = pane.paneId,
+            tabId = pane.tabId,
+            title = pane.displayTitle,
+            agent = pane.agent,
+            lastOpenedMs = System.currentTimeMillis(),
+        )
+        val updated = (listOf(entry) + _uiState.value.recentTabs.filterNot { it.identityKey == entry.identityKey })
+            .take(6)
+        quickSwitchStore.saveRecentTabs(updated)
+        _uiState.update { it.copy(recentTabs = updated) }
+    }
+
+    private fun cacheHostSnapshot(
+        profileId: String,
+        hostId: String,
+        hostName: String,
+        snap: HerdrSnapshot,
+    ) {
+        val entry = CachedHostSnapshot(
+            profileId = profileId,
+            hostId = hostId,
+            hostName = hostName.ifBlank { hostId },
+            updatedAtMs = System.currentTimeMillis(),
+            workspaces = snap.workspaces,
+        )
+        val updated = LinkedHashMap(_uiState.value.cachedHostSnapshots)
+        updated[entry.key] = entry
+        quickSwitchStore.saveSnapshots(updated)
+        _uiState.update { it.copy(cachedHostSnapshots = updated) }
     }
 
     fun closePane() {
@@ -1232,6 +1429,7 @@ class AppController(
 
         val nextSelectedId = when {
             currentStillOnline -> prev.selectedHostId
+            herdrHosts.isEmpty() && disc.connectionState != ConnectionState.CONNECTED -> prev.selectedHostId
             herdrHosts.isNotEmpty() -> {
                 val pref = prev.config.preferredHostId
                 herdrHosts.firstOrNull { it.hostId == pref }?.hostId ?: herdrHosts.first().hostId
@@ -1253,7 +1451,7 @@ class AppController(
             )
         }
 
-        if (nextSelectedId != null && (hostChanged || prev.snapshot == null)) {
+        if (nextSelectedId != null && (hostChanged || prev.snapshot == null) && disc.connectionState == ConnectionState.CONNECTED) {
             scope.launch(Dispatchers.IO) {
                 loadSnapshot(nextSelectedId, showSpinner = prev.snapshot == null)
             }
@@ -1333,6 +1531,11 @@ class AppController(
                 return
             }
             val snap = smart.snapshot ?: return
+            val curState = _uiState.value
+            val resolvedHostName = curState.discovery.hosts.firstOrNull { it.hostId == hostId }?.name
+                ?: curState.paneViewer?.host?.takeIf { it.hostId == hostId }?.name
+                ?: hostId
+            cacheHostSnapshot(curState.activeProfileId, hostId, resolvedHostName, snap)
             _uiState.update { s ->
                 if (s.selectedHostId != hostId) return@update s
                 val updatedViewer = s.paneViewer?.let { v ->

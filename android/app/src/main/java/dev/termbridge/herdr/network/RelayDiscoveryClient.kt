@@ -4,6 +4,7 @@ import dev.termbridge.herdr.data.AppDiagnostics
 import dev.termbridge.herdr.data.PairingConfig
 import dev.termbridge.herdr.protocol.Auth
 import dev.termbridge.herdr.protocol.Frame
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -15,6 +16,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -308,5 +310,89 @@ class RelayDiscoveryClient(
 
     private fun sendControl(ws: WebSocket, payload: Map<String, Any?>) {
         ws.send(Frame.encodeControl(payload).toByteString())
+    }
+
+    companion object {
+        /**
+         * One-shot host list query for background previewing of another environment
+         * without disturbing the active profile's live discovery socket.
+         */
+        suspend fun fetchHostsOnce(
+            config: PairingConfig,
+            timeoutMs: Long = 5_000L,
+        ): List<RemoteHost> {
+            if (!config.isValid) return emptyList()
+            val resolvedUrl = EndpointResolver.resolve(config, forceRefresh = false)
+            val client = TlsPinning.buildClient(resolvedUrl, config.tlsPin)
+            val deferred = CompletableDeferred<List<RemoteHost>>()
+            val instanceId = UUID.randomUUID().toString()
+            var wsRef: WebSocket? = null
+            try {
+                val reqBuilder = Request.Builder().url(resolvedUrl.trim())
+                if (Auth.isRoomPath(resolvedUrl)) {
+                    reqBuilder.header(Auth.ROOM_KEY_HEADER, config.secret.trim())
+                }
+                val listener = object : WebSocketListener() {
+                    override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                        val decoded = runCatching { Frame.decode(bytes.toByteArray()) }.getOrNull()
+                        if (decoded !is Frame.Decoded.Control) return
+                        val msg = decoded.message
+                        when (msg["t"] as? String) {
+                            "auth_challenge" -> {
+                                val nonce = msg["nonce"] as? String ?: ""
+                                val required = msg["required"] as? Boolean ?: true
+                                if (required && nonce.isNotEmpty()) {
+                                    val mac = Auth.hmacSha256Hex(config.secret.trim(), nonce)
+                                    webSocket.send(
+                                        Frame.encodeControl(mapOf("t" to "auth_response", "mac" to mac)).toByteString()
+                                    )
+                                }
+                                webSocket.send(
+                                    Frame.encodeControl(
+                                        mapOf(
+                                            "t" to "hello",
+                                            "role" to "client",
+                                            "hostId" to "",
+                                            "name" to "Android QuickSwitch",
+                                            "wantsHosts" to true,
+                                            "wantsTopology" to false,
+                                            "clientInstanceId" to instanceId,
+                                        )
+                                    ).toByteString()
+                                )
+                            }
+
+                            "host_list_result" -> {
+                                val rawHosts = msg["hosts"] as? List<*> ?: emptyList<Any?>()
+                                val parsed = rawHosts.mapNotNull { item ->
+                                    val map = item as? Map<*, *> ?: return@mapNotNull null
+                                    val id = map["hostId"] as? String ?: return@mapNotNull null
+                                    val name = (map["name"] as? String)?.takeIf { it.isNotBlank() } ?: id
+                                    RemoteHost(hostId = id, name = name)
+                                }.filter { it.isHerdrTunnel }.sortedBy { it.name.lowercase() }
+                                deferred.complete(parsed)
+                            }
+
+                            "error" -> {
+                                if (!deferred.isCompleted) deferred.complete(emptyList())
+                            }
+                        }
+                    }
+
+                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                        if (!deferred.isCompleted) deferred.complete(emptyList())
+                    }
+
+                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                        if (!deferred.isCompleted) deferred.complete(emptyList())
+                    }
+                }
+                wsRef = client.newWebSocket(reqBuilder.build(), listener)
+                return withTimeoutOrNull(timeoutMs) { deferred.await() } ?: emptyList()
+            } finally {
+                wsRef?.close(1000, "preview done")
+                client.dispatcher.executorService.shutdown()
+            }
+        }
     }
 }

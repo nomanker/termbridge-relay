@@ -44,6 +44,14 @@ chmod +x "$APP_BUNDLE/Contents/MacOS/VncJpegEncoder"
 
 cp -R "$REPO_ROOT/_build/prod/rel/termbridge_relay/." "$APP_BUNDLE/Contents/Resources/relay/"
 
+ICON_SRC="$MACOS_DIR/Resources/AppIcon.icns"
+if [ ! -f "$ICON_SRC" ] && [ -f "$SCRIPT_DIR/generate-icon.swift" ]; then
+  swift "$SCRIPT_DIR/generate-icon.swift" "$ICON_SRC"
+fi
+if [ -f "$ICON_SRC" ]; then
+  cp "$ICON_SRC" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+fi
+
 cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -61,6 +69,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
   <string>TermBridge Herdr</string>
   <key>CFBundleDisplayName</key>
   <string>TermBridge Herdr</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>

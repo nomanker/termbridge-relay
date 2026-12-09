@@ -14,10 +14,13 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import dev.termbridge.herdr.data.PairingConfig
@@ -25,6 +28,7 @@ import dev.termbridge.herdr.data.PairingStore
 import dev.termbridge.herdr.ui.AppController
 import dev.termbridge.herdr.ui.PairingScreen
 import dev.termbridge.herdr.ui.PaneScreen
+import dev.termbridge.herdr.ui.RadialQuickSwitcherOverlay
 import dev.termbridge.herdr.ui.RemoteDesktopActivity
 import dev.termbridge.herdr.ui.Screen
 import dev.termbridge.herdr.ui.TermBridgeHerdrTheme
@@ -81,8 +85,9 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(uiState.activeProfileId, uiState.selectedHostId) {
                     workspacesListState.scrollToItem(0)
                 }
-                when (uiState.screen) {
-                    Screen.PAIRING -> PairingScreen(
+                Box(modifier = Modifier.fillMaxSize()) {
+                    when (uiState.screen) {
+                        Screen.PAIRING -> PairingScreen(
                         profiles = uiState.profiles,
                         activeProfileId = uiState.activeProfileId,
                         initialConfig = uiState.config,
@@ -110,13 +115,13 @@ class MainActivity : ComponentActivity() {
                             runCatching {
                                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                             }.onFailure {
-                                Toast.makeText(this, "无法打开系统无障碍设置", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(this@MainActivity, "无法打开系统无障碍设置", Toast.LENGTH_SHORT).show()
                             }
                         },
                         onInstallUpdate = {
-                            controller.downloadAndInstallUpdate(this) {
+                            controller.downloadAndInstallUpdate(this@MainActivity) {
                                 Toast.makeText(
-                                    this,
+                                    this@MainActivity,
                                     "请先开启“允许安装未知应用”，返回后再点一次更新即可",
                                     Toast.LENGTH_LONG,
                                 ).show()
@@ -153,9 +158,9 @@ class MainActivity : ComponentActivity() {
                         onCloseTab = { pane -> controller.closeTab(pane) },
                         onClearSharedImages = { controller.clearQueuedSharedImages() },
                         onInstallUpdate = {
-                            controller.downloadAndInstallUpdate(this) {
+                            controller.downloadAndInstallUpdate(this@MainActivity) {
                                 Toast.makeText(
-                                    this,
+                                    this@MainActivity,
                                     "请先开启“允许安装未知应用”，返回后再点一次更新即可",
                                     Toast.LENGTH_LONG,
                                 ).show()
@@ -183,18 +188,33 @@ class MainActivity : ComponentActivity() {
                                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                                     )
                                 },
-                                onAttachImageUris = { uris -> controller.attachImageUris(this, uris) },
+                                onAttachImageUris = { uris -> controller.attachImageUris(this@MainActivity, uris) },
                                 onRemoveAttachment = { id -> controller.removeAttachment(id) },
                                 onRetryAttachment = { id -> controller.retryAttachment(id) },
-                                onDownloadFile = { path -> controller.downloadRemoteFile(this, path) },
+                                onDownloadFile = { path -> controller.downloadRemoteFile(this@MainActivity, path) },
                                 onRenameTab = { newName -> controller.renameTab(viewer.pane, newName) },
                                 onSendMessage = { text, enter -> controller.sendComposerMessage(text, enter) },
                                 onSendKey = { key -> controller.sendKeys(key) },
                             )
-                        } else {
-                            controller.closePane()
+                            } else {
+                                controller.closePane()
+                            }
                         }
                     }
+
+                    RadialQuickSwitcherOverlay(
+                        state = uiState,
+                        onUpdateDockState = { controller.updateOrbDockState(it) },
+                        onRefreshProfilePreview = { profileId, force ->
+                            controller.refreshProfilePreview(profileId, force)
+                        },
+                        onSwitchProfileOnly = { profileId ->
+                            controller.switchProfile(profileId)
+                        },
+                        onJumpToTab = { profileId, hostId, hostName, pane ->
+                            controller.jumpToTab(profileId, hostId, hostName, pane)
+                        },
+                    )
                 }
             }
         }
