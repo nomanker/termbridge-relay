@@ -83,16 +83,19 @@ fun AgentChatViewport(
     modifier: Modifier = Modifier,
 ) {
     val listState = rememberLazyListState()
+    var hasInitialScrolled by remember { mutableStateOf(false) }
     val messages = snapshot?.messages.orEmpty()
     val lastMsgKey = messages.lastOrNull()?.let { "${it.id}:${it.blocks.size}:${it.blocks.lastOrNull().hashCode()}" }
+    val totalLayoutItems = listState.layoutInfo.totalItemsCount
 
-    LaunchedEffect(lastMsgKey, pendingMessage) {
+    LaunchedEffect(lastMsgKey, pendingMessage, totalLayoutItems) {
         val totalItems = listState.layoutInfo.totalItemsCount
         if (totalItems > 0) {
             val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
             val nearBottom = totalItems - 1 - lastVisible <= 3 || listState.firstVisibleItemIndex == 0
-            if (nearBottom) {
-                listState.scrollToItem(totalItems - 1)
+            if (!hasInitialScrolled || nearBottom) {
+                listState.scrollToItem(index = totalItems - 1, scrollOffset = 100_000)
+                hasInitialScrolled = true
             }
         }
     }

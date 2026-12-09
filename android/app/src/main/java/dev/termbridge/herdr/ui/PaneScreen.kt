@@ -155,7 +155,7 @@ fun PaneScreen(
     val verticalScroll = rememberScrollState()
     val horizontalScroll = rememberScrollState()
     val coroutineScope = rememberCoroutineScope()
-    var hasInitialScrolled by remember(viewer.pane.paneId) { mutableStateOf(false) }
+    var hasInitialScrolled by remember(viewer.host.hostId, viewer.pane.paneId) { mutableStateOf(false) }
     var showFilesSheet by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
 
@@ -203,14 +203,25 @@ fun PaneScreen(
         }
     }
 
-    // Auto-scroll to bottom on initial load, or on live updates ONLY when already near bottom.
-    // Never yank the user back to bottom when they deliberately scrolled up to the top (value == 0).
-    LaunchedEffect(viewer.revision, viewer.rawText.length, viewer.mode, viewer.compactMobile) {
+    // Auto-scroll to bottom on initial load (waiting for post-layout maxValue > 0),
+    // or on live updates ONLY when already near bottom.
+    // Never yank the user back to bottom when they deliberately scrolled up to the top.
+    LaunchedEffect(
+        viewer.host.hostId,
+        viewer.pane.paneId,
+        viewer.revision,
+        viewer.rawText.length,
+        viewer.mode,
+        viewer.compactMobile,
+        verticalScroll.maxValue,
+    ) {
         if (viewer.rawText.isEmpty()) return@LaunchedEffect
         val nearBottom = verticalScroll.maxValue - verticalScroll.value < 260
         if (!hasInitialScrolled || (viewer.mode == PaneReadMode.LIVE && nearBottom)) {
             verticalScroll.scrollTo(verticalScroll.maxValue)
-            hasInitialScrolled = true
+            if (verticalScroll.maxValue > 0) {
+                hasInitialScrolled = true
+            }
         }
     }
 

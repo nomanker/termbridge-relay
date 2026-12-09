@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.ui.Modifier
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
@@ -171,35 +172,37 @@ class MainActivity : ComponentActivity() {
                     Screen.PANE -> {
                         val viewer = uiState.paneViewer
                         if (viewer != null) {
-                            PaneScreen(
-                                viewer = viewer,
-                                onBack = { controller.closePane() },
-                                onToggleChatMode = { controller.toggleChatMode() },
-                                onLoadMoreChat = { controller.loadMoreChatMessages() },
-                                onToggleCompactMobile = { controller.toggleCompactMobile() },
-                                onToggleMobileWidth = { cols -> controller.toggleMobileWidth(cols) },
-                                onToggleMode = { controller.togglePaneMode() },
-                                onLoadMoreHistory = { controller.loadMoreHistory() },
-                                onToggleWrap = { controller.toggleWrapLines() },
-                                onAdjustFont = { controller.adjustFontSize(it) },
-                                onRefresh = { controller.refreshPaneNow() },
-                                onPickImages = {
-                                    photoPickerLauncher.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                    )
-                                },
-                                onAttachImageUris = { uris -> controller.attachImageUris(this@MainActivity, uris) },
-                                onRemoveAttachment = { id -> controller.removeAttachment(id) },
-                                onRetryAttachment = { id -> controller.retryAttachment(id) },
-                                onDownloadFile = { path -> controller.downloadRemoteFile(this@MainActivity, path) },
-                                onRenameTab = { newName -> controller.renameTab(viewer.pane, newName) },
-                                onSendMessage = { text, enter -> controller.sendComposerMessage(text, enter) },
-                                onSendKey = { key -> controller.sendKeys(key) },
-                            )
-                            } else {
-                                controller.closePane()
+                            key(uiState.activeProfileId, viewer.host.hostId, viewer.pane.paneId) {
+                                PaneScreen(
+                                    viewer = viewer,
+                                    onBack = { controller.closePane() },
+                                    onToggleChatMode = { controller.toggleChatMode() },
+                                    onLoadMoreChat = { controller.loadMoreChatMessages() },
+                                    onToggleCompactMobile = { controller.toggleCompactMobile() },
+                                    onToggleMobileWidth = { cols -> controller.toggleMobileWidth(cols) },
+                                    onToggleMode = { controller.togglePaneMode() },
+                                    onLoadMoreHistory = { controller.loadMoreHistory() },
+                                    onToggleWrap = { controller.toggleWrapLines() },
+                                    onAdjustFont = { controller.adjustFontSize(it) },
+                                    onRefresh = { controller.refreshPaneNow() },
+                                    onPickImages = {
+                                        photoPickerLauncher.launch(
+                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                        )
+                                    },
+                                    onAttachImageUris = { uris -> controller.attachImageUris(this@MainActivity, uris) },
+                                    onRemoveAttachment = { id -> controller.removeAttachment(id) },
+                                    onRetryAttachment = { id -> controller.retryAttachment(id) },
+                                    onDownloadFile = { path -> controller.downloadRemoteFile(this@MainActivity, path) },
+                                    onRenameTab = { newName -> controller.renameTab(viewer.pane, newName) },
+                                    onSendMessage = { text, enter -> controller.sendComposerMessage(text, enter) },
+                                    onSendKey = { key -> controller.sendKeys(key) },
+                                )
                             }
+                        } else {
+                            controller.closePane()
                         }
+                    }
                     }
 
                     RadialQuickSwitcherOverlay(
