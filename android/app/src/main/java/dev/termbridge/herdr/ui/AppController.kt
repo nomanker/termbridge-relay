@@ -741,6 +741,9 @@ class AppController(
         scope.launch(Dispatchers.IO) {
             try {
                 val hosts = RelayDiscoveryClient.fetchHostsOnce(targetProfile, timeoutMs = 5_000L)
+                if (hosts.isNotEmpty()) {
+                    pruneOfflineHostsForProfile(profileId, hosts.map { it.hostId }.toSet())
+                }
                 for (host in hosts.take(3)) {
                     val tunnel = HerdrTunnelClient(config = targetProfile, hostId = host.hostId)
                     val rpc = HerdrRpcClient(tunnel)
@@ -883,6 +886,18 @@ class AppController(
         )
         val updated = LinkedHashMap(_uiState.value.cachedHostSnapshots)
         updated[entry.key] = entry
+        quickSwitchStore.saveSnapshots(updated)
+        _uiState.update { it.copy(cachedHostSnapshots = updated) }
+    }
+
+    private fun pruneOfflineHostsForProfile(profileId: String, onlineHostIds: Set<String>) {
+        val current = _uiState.value.cachedHostSnapshots
+        val staleKeys = current.entries
+            .filter { (_, snap) -> snap.profileId == profileId && snap.hostId !in onlineHostIds }
+            .map { it.key }
+        if (staleKeys.isEmpty()) return
+        val updated = LinkedHashMap(current)
+        for (k in staleKeys) updated.remove(k)
         quickSwitchStore.saveSnapshots(updated)
         _uiState.update { it.copy(cachedHostSnapshots = updated) }
     }
@@ -1449,6 +1464,10 @@ class AppController(
                 snapshot = if (hostChanged) null else it.snapshot,
                 snapshotError = if (hostChanged) null else it.snapshotError,
             )
+        }
+
+        if (disc.connectionState == ConnectionState.CONNECTED) {
+            pruneOfflineHostsForProfile(prev.activeProfileId, herdrHosts.map { it.hostId }.toSet())
         }
 
         if (nextSelectedId != null && (hostChanged || prev.snapshot == null) && disc.connectionState == ConnectionState.CONNECTED) {

@@ -75,6 +75,7 @@ import dev.termbridge.herdr.data.OrbDockState
 import dev.termbridge.herdr.data.RecentTabEntry
 import dev.termbridge.herdr.herdr.HerdrPane
 import dev.termbridge.herdr.herdr.HerdrWorkspace
+import dev.termbridge.herdr.network.ConnectionState
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -136,6 +137,7 @@ fun RadialQuickSwitcherOverlay(
         state.profiles,
         state.activeProfileId,
         state.selectedHostId,
+        state.discovery.connectionState,
         state.discovery.hosts,
         state.snapshot,
         state.cachedHostSnapshots,
@@ -198,15 +200,21 @@ fun RadialQuickSwitcherOverlay(
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val widthPx = with(density) { maxWidth.toPx() }
         val heightPx = with(density) { maxHeight.toPx() }
-        val dockState = state.orbDockState
+        // Fixed right-edge thumb position (does not move or get accidentally dragged)
+        val dockRight = true
+        val fixedYFraction = 0.58f
 
         if (expanded || openProgress > 0.01f) {
-            val dockRight = dockState.dockRight
-            val anchorX = if (dockRight) widthPx else 0f
-            val anchorY = (heightPx * dockState.yFraction).coerceIn(heightPx * 0.36f, heightPx * 0.68f)
+            val anchorX = widthPx
+            val topSafePx = with(density) { 168.dp.toPx() }
+            val bottomSafePx = with(density) { 64.dp.toPx() }
+            val anchorY = (heightPx * fixedYFraction)
+                .coerceIn(topSafePx + with(density) { 180.dp.toPx() }, heightPx - bottomSafePx - with(density) { 180.dp.toPx() })
 
             val padOppPx = with(density) { 54.dp.toPx() }
-            val maxR = minOf(widthPx - padOppPx, heightPx * 0.43f).coerceAtLeast(with(density) { 240.dp.toPx() })
+            val maxVerticalR = minOf(anchorY - topSafePx, heightPx - bottomSafePx - anchorY) / 0.94f
+            val maxR = minOf(widthPx - padOppPx, maxVerticalR)
+                .coerceAtLeast(with(density) { 220.dp.toPx() })
             val rEnv = maxR * 0.33f * openProgress
             val rWs = maxR * 0.63f * openProgress
             val rTab = maxR * 0.94f * openProgress
@@ -657,21 +665,14 @@ fun RadialQuickSwitcherOverlay(
                 }
             }
         } else if (!imeVisible) {
-            // Collapsed edge-docked floating radial orb (draggable vertically & flips left/right edge)
+            // Fixed edge-docked floating radial orb (stationary — tap only, never drifts)
             val orbSize = 46.dp
             val orbSizePx = with(density) { orbSize.toPx() }
             val tuckPx = with(density) { 4.dp.toPx() }
 
-            var dragging by remember { mutableStateOf(false) }
-            var dragX by remember { mutableFloatStateOf(0f) }
-            var dragY by remember { mutableFloatStateOf(0f) }
-
-            val restX = if (dockState.dockRight) (widthPx - orbSizePx + tuckPx) else -tuckPx
-            val restY = (heightPx * dockState.yFraction - orbSizePx / 2f)
+            val restX = widthPx - orbSizePx + tuckPx
+            val restY = (heightPx * fixedYFraction - orbSizePx / 2f)
                 .coerceIn(heightPx * 0.16f, heightPx * 0.84f - orbSizePx)
-
-            val displayX = if (dragging) dragX else restX
-            val displayY = if (dragging) dragY else restY
 
             Surface(
                 color = HerdrColors.SurfaceElevated.copy(alpha = 0.88f),
@@ -679,36 +680,12 @@ fun RadialQuickSwitcherOverlay(
                 border = BorderStroke(1.5.dp, HerdrColors.Accent.copy(alpha = 0.78f)),
                 shadowElevation = 8.dp,
                 modifier = Modifier
-                    .offset { IntOffset(displayX.roundToInt(), displayY.roundToInt()) }
+                    .offset { IntOffset(restX.roundToInt(), restY.roundToInt()) }
                     .size(orbSize)
-                    .pointerInput(widthPx, heightPx, dockState) {
-                        detectTapGestures {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            expanded = true
-                        }
-                    }
-                    .pointerInput(widthPx, heightPx, dockState) {
-                        detectDragGestures(
-                            onDragStart = {
-                                dragging = true
-                                dragX = restX
-                                dragY = restY
-                            },
-                            onDragEnd = {
-                                dragging = false
-                                val nextRight = (dragX + orbSizePx / 2f) >= (widthPx / 2f)
-                                val nextYFrac = ((dragY + orbSizePx / 2f) / heightPx).coerceIn(0.18f, 0.82f)
-                                onUpdateDockState(OrbDockState(dockRight = nextRight, yFraction = nextYFrac))
-                            },
-                            onDragCancel = {
-                                dragging = false
-                            },
-                            onDrag = { change, amount ->
-                                change.consume()
-                                dragX = (dragX + amount.x).coerceIn(-tuckPx, widthPx - orbSizePx + tuckPx)
-                                dragY = (dragY + amount.y).coerceIn(heightPx * 0.14f, heightPx * 0.86f - orbSizePx)
-                            },
-                        )
+                    .clip(CircleShape)
+                    .clickable {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        expanded = true
                     },
             ) {
                 Box(contentAlignment = Alignment.Center) {
@@ -716,7 +693,7 @@ fun RadialQuickSwitcherOverlay(
                     Canvas(modifier = Modifier.size(24.dp)) {
                         val c = Offset(size.width / 2f, size.height / 2f)
                         val stroke = Stroke(width = 1.9.dp.toPx(), cap = StrokeCap.Round)
-                        val start = if (dockState.dockRight) 125f else -55f
+                        val start = 125f
                         val sweep = 110f
                         drawArc(
                             color = HerdrColors.Green,
@@ -988,11 +965,16 @@ private fun buildEnvSlots(state: AppUiState): List<EnvWheelSlot> {
             .associateBy { it.hostId }
 
         val hostIds = LinkedHashSet<String>()
-        if (isActiveProfile) {
+        if (isActiveProfile && state.discovery.connectionState == ConnectionState.CONNECTED) {
+            // Authoritative live host list for the active profile — never include stale offline/renamed hosts
             state.discovery.hosts.filter { it.isHerdrTunnel }.forEach { hostIds.add(it.hostId) }
-            state.selectedHostId?.let { hostIds.add(it) }
+        } else {
+            if (isActiveProfile) {
+                state.discovery.hosts.filter { it.isHerdrTunnel }.forEach { hostIds.add(it.hostId) }
+                state.selectedHostId?.let { hostIds.add(it) }
+            }
+            cachedForProfile.keys.forEach { hostIds.add(it) }
         }
-        cachedForProfile.keys.forEach { hostIds.add(it) }
 
         if (hostIds.isEmpty()) {
             slots.add(
