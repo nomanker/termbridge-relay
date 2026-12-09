@@ -13,7 +13,10 @@ defmodule TermbridgeRelay.Application do
     children =
       case mode do
         :host ->
-          [TermbridgeRelay.Herdr.HostBridge]
+          [
+            TermbridgeRelay.Herdr.HostBridge,
+            TermbridgeRelay.Herdr.CliDaemon
+          ]
 
         :monitor ->
           [TermbridgeRelay.Herdr.Monitor]

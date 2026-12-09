@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">TermBridge Herdr</string>
+    <string name="phone_use_service_label">TermBridge 远程操控</string>
+    <string name="phone_use_service_description">仅在你在 TermBridge Herdr 设置页主动开启“远程手机操控”时生效，用于向你的 Mac 提供基于无障碍树的快速精准操作（自动遮蔽密码框，不上传隐私文件）。可随时在通知栏或系统无障碍设置中一键关闭。</string>
 </resources>

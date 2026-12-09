@@ -1,0 +1,546 @@
+#!/usr/bin/env python3
+"""
+tb — Unified CLI for TermBridge Herdr.
+
+Fast path: talks over ~/.config/termbridge-relay/cli.sock to the already-running
+Mac TermBridge Herdr.app BEAM daemon (zero VM cold-start, warm Relay WebSocket).
+Fallback: invokes the bundled standalone Elixir OTP release automatically.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+from typing import Any, Dict, List, Optional, Tuple
+
+
+SCRIPT_PATH = os.path.realpath(__file__)
+BIN_DIR = os.path.dirname(SCRIPT_PATH)
+CONFIG_DIR = os.path.expanduser("~/.config/termbridge-relay")
+DEFAULT_CLI_SOCK = os.path.join(CONFIG_DIR, "cli.sock")
+LAST_SNAP_FILE = os.path.join(CONFIG_DIR, "last_snap.txt")
+
+
+def eprint(msg: str) -> None:
+    sys.stderr.write(msg + "\n")
+
+
+def print_help() -> None:
+    print(
+        """tb — TermBridge Herdr 统一命令行工具
+
+用法:
+  tb phone <action> [args...]    无障碍 AX 树远程操控 Android（快速、精准、支持外网/5G）
+  tb diag [--json] [--host ID]   拉取手机脱敏运行日志与状态
+  tb hosts [--json]              列出当前中继房间在线主机
+  tb upload <file> [opts...]     上传本地文件到远端 Mac
+  tb herdr [args...]             通过隧道连接远端 Herdr
+  tb host [opts...]              运行 Herdr Host 守护进程
+  tb monitor [opts...]           实时监控中继房间拓扑
+
+常用手机操控子命令 (`tb phone ...`):
+  status                         查看远程操控开关与无障碍服务状态
+  observe                        获取当前界面 AX 树（自动缓存一次性 snapshot token）
+  click <id> [-o]                点击节点（支持 --snap <tok>，省略则用最近一次缓存）
+  long-click <id> [-o]           长按节点
+  set-text <id> <text> [-o]      在输入框填入文本（原生支持中文/Unicode，禁用密码框）
+  read-text <id>                 读取节点完整文本
+  scroll <forward|backward> <id> [-o]   滚动容器
+  open <target> [-o]             打开应用包名 / https URL / settings / files / downloads
+  apps [query]                   列出已安装可启动应用（支持关键字过滤）
+  back | home | recents | notifications [-o]   系统全局按键
+  screenshot [out.jpg]           按需视觉兜底截屏（<=170KB JPEG，保存文件并缓存 token）
+  tap <x> <y> [-o]               归一化坐标点击 (0..1)
+  swipe <x1> <y1> <x2> <y2> [-o] 归一化坐标滑动 (0..1，可选 --duration MS)
+  raw '<json>'                   直接发送原始 phone-use JSON 请求
+
+通用选项 (`tb phone` / `tb diag`):
+  -o, --observe                  动作完成后自动等待并附带最新 AX 树
+  --settle <ms>                  动作后等待毫秒数再观察（默认 260）
+  --snap <token>                 显式指定 snapshot token（不传则自动复用上次 token）
+  --host <host_id>               指定目标手机 hostId
+  --relay <url>                  指定中继地址（自动跳过本地守护进程）
+  --secret <secret>              指定中继密钥
+  --pin <sha256>                 指定 TLS 证书指纹
+  --json                         输出原始 JSON
+  --no-daemon                    跳过本地 cli.sock，直接冷启动 Elixir"""
+    )
+
+
+def save_last_snap(token: Optional[str]) -> None:
+    if not token or not isinstance(token, str):
+        return
+    try:
+        os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+        fd = os.open(LAST_SNAP_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(token.strip() + "\n")
+    except OSError:
+        pass
+
+
+def load_last_snap() -> str:
+    try:
+        with open(LAST_SNAP_FILE, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def call_daemon(payload: Dict[str, Any], timeout_s: float = 20.0) -> Optional[Dict[str, Any]]:
+    sock_path = os.environ.get("TB_CLI_SOCKET", DEFAULT_CLI_SOCK)
+    if not sock_path or sock_path == "off" or not os.path.exists(sock_path):
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout_s)
+    try:
+        s.connect(sock_path)
+        s.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+        chunks: List[bytes] = []
+        while True:
+            data = s.recv(65536)
+            if not data:
+                break
+            chunks.append(data)
+            if b"\n" in data:
+                break
+        raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        if not raw:
+            return None
+        return json.loads(raw)
+    except OSError:
+        return None
+    except json.JSONDecodeError:
+        return None
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def run_elixir_eval(expr: str, extra_env: Dict[str, str]) -> Tuple[int, str, str]:
+    env = os.environ.copy()
+    env.setdefault("LANG", "en_US.UTF-8")
+    env.setdefault("LC_ALL", "en_US.UTF-8")
+    env["RELEASE_DISTRIBUTION"] = "none"
+    tmp_dir = tempfile.mkdtemp(prefix="tb-cli-erl-")
+    env["RELEASE_TMP"] = tmp_dir
+    env.update(extra_env)
+
+    rel_bin = os.path.join(BIN_DIR, "termbridge_relay")
+    if not os.path.exists(rel_bin):
+        return 127, "", f"termbridge_relay binary not found at {rel_bin}"
+
+    try:
+        proc = subprocess.run(
+            [rel_bin, "eval", expr],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    finally:
+        try:
+            subprocess.run(["rm", "-rf", tmp_dir], check=False)
+        except OSError:
+            pass
+
+
+def parse_common_flags(argv: List[str]) -> Tuple[Dict[str, Any], List[str]]:
+    opts: Dict[str, Any] = {
+        "json": False,
+        "observe": False,
+        "no_daemon": False,
+        "host": "",
+        "snap": "",
+        "settle_ms": None,
+        "duration_ms": None,
+        "relay": "",
+        "secret": "",
+        "pin": "",
+        "out": "",
+    }
+    pos: List[str] = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--json":
+            opts["json"] = True
+            i += 1
+        elif a in ("--observe", "-o"):
+            opts["observe"] = True
+            i += 1
+        elif a == "--no-daemon":
+            opts["no_daemon"] = True
+            i += 1
+        elif a == "--host" and i + 1 < len(argv):
+            opts["host"] = argv[i + 1]
+            i += 2
+        elif a in ("--snap", "--snapshot") and i + 1 < len(argv):
+            opts["snap"] = argv[i + 1]
+            i += 2
+        elif a == "--settle" and i + 1 < len(argv):
+            opts["settle_ms"] = int(argv[i + 1])
+            i += 2
+        elif a == "--duration" and i + 1 < len(argv):
+            opts["duration_ms"] = int(argv[i + 1])
+            i += 2
+        elif a == "--relay" and i + 1 < len(argv):
+            opts["relay"] = argv[i + 1]
+            i += 2
+        elif a == "--secret" and i + 1 < len(argv):
+            opts["secret"] = argv[i + 1]
+            i += 2
+        elif a == "--pin" and i + 1 < len(argv):
+            opts["pin"] = argv[i + 1]
+            i += 2
+        elif a in ("--out", "-O") and i + 1 < len(argv):
+            opts["out"] = argv[i + 1]
+            i += 2
+        else:
+            pos.append(a)
+            i += 1
+    return opts, pos
+
+
+def should_use_daemon(opts: Dict[str, Any]) -> bool:
+    if opts["no_daemon"]:
+        return False
+    if opts["relay"] or opts["secret"] or opts["pin"]:
+        return False
+    if os.environ.get("RELAY_URL") or os.environ.get("TB_SECRET"):
+        return False
+    return True
+
+
+def format_observation(obs: Dict[str, Any]) -> None:
+    snap = obs.get("snapshot", "")
+    if snap:
+        save_last_snap(snap)
+    pkg = obs.get("package", "")
+    screen = obs.get("screen", "")
+    nodes = obs.get("nodes") or []
+    truncated = obs.get("truncated", False)
+    print(f"snapshot={snap} package={pkg} screen={screen} nodes={len(nodes)} truncated={str(truncated).lower()}")
+    for n in nodes:
+        nid = n.get("id")
+        cls = n.get("class", "")
+        text = n.get("text", "")
+        desc = n.get("description", "")
+        vid = n.get("view_id", "")
+        actions = n.get("actions") or []
+        bounds = n.get("bounds") or []
+        parts = [f"  [{nid}] {cls}"]
+        if text:
+            parts.append(json.dumps(text, ensure_ascii=False))
+        if desc and desc != text:
+            parts.append(f"({desc})")
+        if vid:
+            parts.append(f"#{vid}")
+        flags = []
+        if n.get("checked") is True:
+            flags.append("checked")
+        if n.get("selected") is True:
+            flags.append("selected")
+        if n.get("focused") is True:
+            flags.append("focused")
+        if n.get("password") is True:
+            flags.append("password")
+        if flags:
+            parts.append("[" + ",".join(flags) + "]")
+        if actions:
+            parts.append("actions=" + ",".join(actions))
+        if len(bounds) == 4:
+            parts.append(f"bounds={bounds[0]:.2f},{bounds[1]:.2f}..{bounds[2]:.2f},{bounds[3]:.2f}")
+        print(" ".join(parts))
+
+
+def handle_phone_response(action: str, data: Dict[str, Any], opts: Dict[str, Any]) -> int:
+    # Always cache snapshot token if returned
+    if isinstance(data.get("snapshot"), str):
+        save_last_snap(data["snapshot"])
+    if isinstance(data.get("observation"), dict) and isinstance(data["observation"].get("snapshot"), str):
+        save_last_snap(data["observation"]["snapshot"])
+
+    # Handle screenshot binary saving before printing
+    saved_path = ""
+    if action == "screenshot" and data.get("ok") and isinstance(data.get("image_base64"), str):
+        out_path = opts["out"]
+        if not out_path:
+            out_path = os.path.join(tempfile.gettempdir(), f"tb-phone-{data.get('snapshot', 'shot')}.jpg")
+        raw_jpg = base64.b64decode(data["image_base64"])
+        with open(out_path, "wb") as f:
+            f.write(raw_jpg)
+        saved_path = out_path
+
+    if opts["json"]:
+        out = dict(data)
+        if saved_path:
+            out["saved_path"] = saved_path
+        print(json.dumps(out, ensure_ascii=False))
+        return 0 if data.get("ok") else 1
+
+    if not data.get("ok"):
+        eprint(f"error: {data.get('error', 'unknown error')}")
+        return 1
+
+    if action == "observe":
+        format_observation(data)
+    elif action == "status":
+        host = data.get("_host_id") or data.get("hostId") or ""
+        print(f"host={host} device={data.get('device', '')} screen={data.get('screen', '')}")
+        print(
+            f"enabled={data.get('enabled')} accessibility_running={data.get('accessibility_running')} "
+            f"package={data.get('package', '')}"
+        )
+    elif action == "apps":
+        apps = data.get("apps") or []
+        print(f"apps={len(apps)}")
+        for app in sorted(apps, key=lambda x: (x.get("label", "").lower(), x.get("package", ""))):
+            print(f"  {app.get('label', '')}\t{app.get('package', '')}")
+    elif action == "read_text":
+        print(data.get("text", ""))
+    elif action == "screenshot":
+        print(
+            f"snapshot={data.get('snapshot', '')} screen={data.get('screen', '')} "
+            f"bytes={data.get('bytes', 0)} saved={saved_path}"
+        )
+    else:
+        print(f"ok=true next={data.get('next', 'observe')}")
+        if isinstance(data.get("observation"), dict):
+            format_observation(data["observation"])
+    return 0
+
+
+def build_phone_request(pos: List[str], opts: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    if not pos or pos[0] in ("-h", "--help", "help"):
+        print_help()
+        sys.exit(0)
+
+    sub = pos[0]
+    args = pos[1:]
+
+    def require_snap() -> str:
+        tok = opts["snap"] or load_last_snap()
+        if not tok:
+            eprint("error: missing snapshot token (run `tb phone observe` first or pass --snap <token>)")
+            sys.exit(2)
+        return tok
+
+    req: Dict[str, Any]
+    action: str
+
+    if sub == "raw":
+        if not args:
+            eprint("Usage: tb phone raw '<json>'")
+            sys.exit(2)
+        req = json.loads(args[0])
+        action = str(req.get("action", "raw"))
+    elif sub in ("status", "observe", "back", "home", "recents", "notifications"):
+        action = sub
+        req = {"action": sub}
+    elif sub == "apps":
+        action = "apps"
+        req = {"action": "apps"}
+        if args:
+            req["query"] = " ".join(args)
+    elif sub == "open":
+        if not args:
+            eprint("Usage: tb phone open <package|https://...|settings|files|downloads|about>")
+            sys.exit(2)
+        action = "open"
+        req = {"action": "open", "target": args[0]}
+    elif sub in ("click", "long-click", "long_click", "read-text", "read_text"):
+        if not args:
+            eprint(f"Usage: tb phone {sub} <node_id> [--snap <token>]")
+            sys.exit(2)
+        action = sub.replace("-", "_")
+        req = {"action": action, "snapshot": require_snap(), "id": int(args[0])}
+    elif sub in ("set-text", "set_text"):
+        if len(args) < 2:
+            eprint("Usage: tb phone set-text <node_id> <text> [--snap <token>]")
+            sys.exit(2)
+        action = "set_text"
+        req = {
+            "action": "set_text",
+            "snapshot": require_snap(),
+            "id": int(args[0]),
+            "text": " ".join(args[1:]),
+        }
+    elif sub == "scroll":
+        if len(args) < 2 or args[0] not in ("forward", "backward", "down", "up"):
+            eprint("Usage: tb phone scroll <forward|backward> <node_id> [--snap <token>]")
+            sys.exit(2)
+        direction = "forward" if args[0] in ("forward", "down") else "backward"
+        action = f"scroll_{direction}"
+        req = {"action": action, "snapshot": require_snap(), "id": int(args[1])}
+    elif sub == "screenshot":
+        action = "screenshot"
+        if args and not opts["out"]:
+            opts["out"] = args[0]
+        req = {"action": "screenshot"}
+    elif sub == "tap":
+        if len(args) < 2:
+            eprint("Usage: tb phone tap <x> <y> [--snap <token>]")
+            sys.exit(2)
+        action = "tap"
+        req = {
+            "action": "tap",
+            "snapshot": require_snap(),
+            "x": float(args[0]),
+            "y": float(args[1]),
+        }
+    elif sub == "swipe":
+        if len(args) < 4:
+            eprint("Usage: tb phone swipe <x1> <y1> <x2> <y2> [--snap <token>] [--duration MS]")
+            sys.exit(2)
+        action = "swipe"
+        req = {
+            "action": "swipe",
+            "snapshot": require_snap(),
+            "x1": float(args[0]),
+            "y1": float(args[1]),
+            "x2": float(args[2]),
+            "y2": float(args[3]),
+        }
+        if opts["duration_ms"] is not None:
+            req["duration_ms"] = opts["duration_ms"]
+    else:
+        eprint(f"Unknown phone action: {sub} (run `tb --help`)")
+        sys.exit(2)
+
+    if opts["observe"]:
+        req["observe"] = True
+    if opts["settle_ms"] is not None:
+        req["settle_ms"] = opts["settle_ms"]
+    return action, req
+
+
+def cmd_phone(argv: List[str]) -> int:
+    opts, pos = parse_common_flags(argv)
+    action, req = build_phone_request(pos, opts)
+
+    data: Optional[Dict[str, Any]] = None
+    if should_use_daemon(opts):
+        data = call_daemon({"cmd": "phone", "host_id": opts["host"], "req": req})
+
+    if data is None:
+        extra_env: Dict[str, str] = {
+            "TB_PHONE_REQ": json.dumps(req, ensure_ascii=False),
+            "TB_PHONE_HOST": opts["host"],
+        }
+        if opts["relay"]:
+            extra_env["RELAY_URL"] = opts["relay"]
+        if opts["secret"]:
+            extra_env["TB_SECRET"] = opts["secret"]
+        if opts["pin"]:
+            extra_env["TB_TLS_PIN"] = opts["pin"]
+        rc, out, err = run_elixir_eval("TermbridgeRelay.Herdr.PhoneUseClient.cli()", extra_env)
+        if rc != 0:
+            if err.strip():
+                eprint(err.strip())
+            return rc
+        try:
+            data = json.loads(out.strip().splitlines()[-1])
+        except Exception as exc:
+            eprint(f"tb phone error: failed to parse reply ({exc}): {out.strip()}")
+            return 1
+
+    return handle_phone_response(action, data, opts)
+
+
+def print_pretty_diag(data: Dict[str, Any]) -> None:
+    host_id = data.get("_host_id") or data.get("host_id") or ""
+    print(f"=== Remote Phone Diagnostics ({host_id}) ===")
+    print(f"App:     v{data.get('appVersion')} (code {data.get('versionCode')})")
+    print(f"Device:  {data.get('device')} (Android API {data.get('androidSdk')})")
+    print(f"Uptime:  {data.get('uptimeSec')}s")
+    print(f"State:   {json.dumps(data.get('state') or {}, ensure_ascii=False)}")
+    last_crash = data.get("lastCrash")
+    if isinstance(last_crash, str) and last_crash:
+        print(f"LastCrash:\n{last_crash}")
+    logs = data.get("logs") or []
+    print(f"--- Recent Logs ({len(logs)}) ---")
+    for entry in logs:
+        print(f"{entry.get('time')} [{entry.get('level')}/{entry.get('tag')}] {entry.get('msg')}")
+
+
+def cmd_diag(argv: List[str]) -> int:
+    opts, _pos = parse_common_flags(argv)
+    if should_use_daemon(opts):
+        data = call_daemon({"cmd": "diag", "host_id": opts["host"]})
+        if data is not None:
+            if opts["json"]:
+                print(json.dumps(data, ensure_ascii=False))
+                return 0 if data.get("ok") else 1
+            if not data.get("ok"):
+                eprint(f"tb diag error: {data.get('error', 'unknown error')}")
+                return 1
+            print_pretty_diag(data)
+            return 0
+
+    # Fallback to bundled tb-diag
+    tb_diag = os.path.join(BIN_DIR, "tb-diag")
+    os.execv(tb_diag, [tb_diag] + argv)
+    return 1
+
+
+def cmd_hosts(argv: List[str]) -> int:
+    opts, _pos = parse_common_flags(argv)
+    data = call_daemon({"cmd": "ping"})
+    if data is None:
+        eprint("error: local TermBridge CLI daemon is not running (open TermBridge Herdr.app first)")
+        return 1
+    if opts["json"]:
+        print(json.dumps(data, ensure_ascii=False))
+        return 0
+    hosts = data.get("hosts") or []
+    warm = set(data.get("warm_hosts") or [])
+    print(f"online_hosts={len(hosts)}")
+    for h in hosts:
+        hid = h.get("hostId", "")
+        name = h.get("name", "")
+        tag = " [warm]" if hid in warm else ""
+        print(f"  {hid}\t{name}{tag}")
+    return 0
+
+
+def exec_sibling(name: str, argv: List[str]) -> int:
+    target = os.path.join(BIN_DIR, name)
+    if not os.path.exists(target):
+        eprint(f"error: subcommand binary not found: {target}")
+        return 127
+    os.execv(target, [target] + argv)
+    return 1
+
+
+def main() -> int:
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        print_help()
+        return 0
+
+    cmd = sys.argv[1]
+    rest = sys.argv[2:]
+
+    if cmd == "phone":
+        return cmd_phone(rest)
+    if cmd == "diag":
+        return cmd_diag(rest)
+    if cmd == "hosts":
+        return cmd_hosts(rest)
+    if cmd in ("upload", "herdr", "host", "monitor"):
+        return exec_sibling(f"tb-{cmd}", rest)
+
+    eprint(f"Unknown command: {cmd} (run `tb --help`)")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

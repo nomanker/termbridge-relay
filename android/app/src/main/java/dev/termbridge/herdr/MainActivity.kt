@@ -7,6 +7,7 @@ import android.net.Network
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
@@ -88,6 +89,8 @@ class MainActivity : ComponentActivity() {
                         canNavigateBack = uiState.config.isValid,
                         updateState = uiState.updateState,
                         remoteDiagEnabled = uiState.remoteDiagEnabled,
+                        phoneUseEnabled = uiState.phoneUseEnabled,
+                        phoneUseAccessibilityActive = uiState.phoneUseAccessibilityActive,
                         diagHostId = uiState.diagHostId,
                         onBack = { controller.closePairingScreenIfConfigured() },
                         onScanQr = { launchQrScanner() },
@@ -102,6 +105,14 @@ class MainActivity : ComponentActivity() {
                         onDisconnect = { controller.disconnectAndReset() },
                         onCheckUpdate = { controller.checkForUpdates(silent = false) },
                         onToggleRemoteDiag = { controller.setRemoteDiagEnabled(it) },
+                        onTogglePhoneUse = { controller.setPhoneUseEnabled(it) },
+                        onOpenAccessibilitySettings = {
+                            runCatching {
+                                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                            }.onFailure {
+                                Toast.makeText(this, "无法打开系统无障碍设置", Toast.LENGTH_SHORT).show()
+                            }
+                        },
                         onInstallUpdate = {
                             controller.downloadAndInstallUpdate(this) {
                                 Toast.makeText(

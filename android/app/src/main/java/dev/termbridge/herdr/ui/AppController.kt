@@ -26,10 +26,13 @@ import dev.termbridge.herdr.herdr.MobilePaneFormatter
 import dev.termbridge.herdr.network.ConnectionState
 import dev.termbridge.herdr.network.EndpointResolver
 import dev.termbridge.herdr.network.HerdrTunnelClient
-import dev.termbridge.herdr.network.PhoneDiagHostClient
+import dev.termbridge.herdr.network.PhoneReverseHostManager
 import dev.termbridge.herdr.network.RelayDiscoveryClient
 import dev.termbridge.herdr.network.RelayDiscoveryState
 import dev.termbridge.herdr.network.RemoteHost
+import dev.termbridge.herdr.phoneuse.PhoneRemoteControlService
+import dev.termbridge.herdr.phoneuse.PhoneUseAccessibilityService
+import dev.termbridge.herdr.phoneuse.PhoneUseStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -122,6 +125,8 @@ data class AppUiState(
     val queuedSharedImages: List<EncodedImage> = emptyList(),
     val updateState: AndroidUpdateState = AndroidUpdateState.Idle,
     val remoteDiagEnabled: Boolean = true,
+    val phoneUseEnabled: Boolean = false,
+    val phoneUseAccessibilityActive: Boolean = false,
     val diagHostId: String = "",
     val preferChatMode: Boolean = false,
     val lastOpenedPaneId: String? = null,
@@ -139,7 +144,6 @@ class AppController(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val discoveryClient = RelayDiscoveryClient()
-    private val diagHostClient = PhoneDiagHostClient()
     private val rpcLock = Mutex()
 
     private val _uiState = MutableStateFlow(AppUiState())
@@ -165,7 +169,9 @@ class AppController(
                 .put("onlineHosts", s.discovery.hosts.size)
                 .put("selectedHostId", s.selectedHostId ?: "")
                 .put("activePaneId", s.paneViewer?.pane?.paneId ?: "")
-                .put("diagHostId", diagHostClient.hostId)
+                .put("diagHostId", PhoneReverseHostManager.hostId)
+                .put("phoneUseEnabled", s.phoneUseEnabled)
+                .put("phoneUseAccessibilityActive", PhoneUseAccessibilityService.isRunning())
                 .put("lastDiscoveryError", s.discovery.error ?: "")
                 .put("lastPaneError", s.paneViewer?.error ?: "")
         }
@@ -173,6 +179,8 @@ class AppController(
         val storeState = store.loadStore()
         val saved = storeState.activeProfile
         val diagEnabled = AppDiagnostics.isRemoteDiagEnabled(context)
+        val phoneUseEnabled = PhoneUseStore.isEnabled(context)
+        val phoneUseActive = PhoneUseAccessibilityService.isRunning()
         val preferChat = store.loadPreferChatMode()
         _uiState.update {
             it.copy(
@@ -182,7 +190,9 @@ class AppController(
                 screen = if (saved.isValid) Screen.WORKSPACES else Screen.PAIRING,
                 selectedHostId = saved.preferredHostId.ifBlank { null },
                 remoteDiagEnabled = diagEnabled,
-                diagHostId = diagHostClient.hostId,
+                phoneUseEnabled = phoneUseEnabled,
+                phoneUseAccessibilityActive = phoneUseActive,
+                diagHostId = PhoneReverseHostManager.hostId,
                 preferChatMode = preferChat,
             )
         }
@@ -195,7 +205,7 @@ class AppController(
 
         if (saved.isValid) {
             discoveryClient.connect(saved)
-            diagHostClient.configure(saved, diagEnabled)
+            PhoneRemoteControlService.sync(context)
             startSnapshotPolling()
         }
         checkForUpdates(silent = true)
@@ -204,7 +214,30 @@ class AppController(
     fun setRemoteDiagEnabled(enabled: Boolean) {
         AppDiagnostics.setRemoteDiagEnabled(context, enabled)
         _uiState.update { it.copy(remoteDiagEnabled = enabled) }
-        diagHostClient.configure(_uiState.value.config, enabled)
+        PhoneReverseHostManager.syncFromStore(context)
+    }
+
+    fun setPhoneUseEnabled(enabled: Boolean) {
+        PhoneUseStore.setEnabled(context, enabled)
+        _uiState.update {
+            it.copy(
+                phoneUseEnabled = enabled,
+                phoneUseAccessibilityActive = PhoneUseAccessibilityService.isRunning(),
+            )
+        }
+        PhoneRemoteControlService.sync(context)
+    }
+
+    fun refreshPhoneUseStatus() {
+        val enabled = PhoneUseStore.isEnabled(context)
+        val active = PhoneUseAccessibilityService.isRunning()
+        _uiState.update {
+            it.copy(
+                phoneUseEnabled = enabled,
+                phoneUseAccessibilityActive = active,
+            )
+        }
+        PhoneRemoteControlService.sync(context)
     }
 
     fun onForegroundChanged(foreground: Boolean) {
@@ -216,10 +249,11 @@ class AppController(
             return
         }
 
+        refreshPhoneUseStatus()
         val state = _uiState.value
         if (!state.config.isValid) return
         discoveryClient.reconnectNowIfNeeded("foreground")
-        diagHostClient.ensureConnectedNow()
+        PhoneReverseHostManager.ensureConnectedNow()
         startSnapshotPolling()
 
         val viewer = state.paneViewer
@@ -237,9 +271,11 @@ class AppController(
 
     fun onNetworkChanged(event: String) {
         AppDiagnostics.info("NET", event)
+        if (_uiState.value.config.isValid) {
+            PhoneReverseHostManager.ensureConnectedNow()
+        }
         if (!inForeground || !_uiState.value.config.isValid) return
         discoveryClient.reconnectNowIfNeeded(event, force = true)
-        diagHostClient.ensureConnectedNow()
         closeActiveRpc()
         val state = _uiState.value
         if (state.screen == Screen.PANE && state.paneViewer != null) {
@@ -402,7 +438,7 @@ class AppController(
         stopSnapshotPolling()
         stopPanePolling()
         closeActiveRpc()
-        diagHostClient.stop()
+        PhoneReverseHostManager.stop()
         discoveryClient.disconnect()
 
         _uiState.update {
@@ -420,13 +456,16 @@ class AppController(
         }
         if (active.isValid) {
             discoveryClient.connect(active)
-            diagHostClient.configure(active, _uiState.value.remoteDiagEnabled)
+            PhoneRemoteControlService.sync(context)
             startSnapshotPolling()
+        } else {
+            PhoneRemoteControlService.sync(context)
         }
     }
 
     fun openPairingScreen() {
         stopPanePolling()
+        refreshPhoneUseStatus()
         _uiState.update { it.copy(screen = Screen.PAIRING) }
     }
 
@@ -442,7 +481,8 @@ class AppController(
         stopSnapshotPolling()
         stopPanePolling()
         closeActiveRpc()
-        diagHostClient.stop()
+        PhoneReverseHostManager.stop()
+        PhoneRemoteControlService.sync(context)
         discoveryClient.disconnect()
         val fresh = PairingConfig()
         _uiState.value = AppUiState(
@@ -451,7 +491,9 @@ class AppController(
             activeProfileId = fresh.id,
             config = fresh,
             remoteDiagEnabled = _uiState.value.remoteDiagEnabled,
-            diagHostId = diagHostClient.hostId,
+            phoneUseEnabled = PhoneUseStore.isEnabled(context),
+            phoneUseAccessibilityActive = PhoneUseAccessibilityService.isRunning(),
+            diagHostId = PhoneReverseHostManager.hostId,
         )
     }
 
@@ -1175,7 +1217,9 @@ class AppController(
         stopSnapshotPolling()
         stopPanePolling()
         closeActiveRpc()
-        diagHostClient.close()
+        if (!PhoneUseStore.isEnabled(context)) {
+            PhoneReverseHostManager.stop()
+        }
         discoveryClient.close()
         scope.cancel()
     }

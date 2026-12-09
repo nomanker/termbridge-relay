@@ -17,8 +17,7 @@ defmodule TermbridgeRelay.Herdr.DiagClient do
     {:ok, _} = Application.ensure_all_started(:jason)
     {:ok, _} = Application.ensure_all_started(:msgpax)
 
-    {relay_url, secret, tls_pin, discovery_url, discovery_token} =
-      resolve_connection_from_env_or_macos_defaults()
+    {relay_url, secret, tls_pin, discovery_url, discovery_token} = resolve_connection()
 
     host_id = System.get_env("TB_DIAG_HOST") || ""
     raw_json? = System.get_env("TB_DIAG_JSON") == "1"
@@ -243,7 +242,8 @@ defmodule TermbridgeRelay.Herdr.DiagClient do
     if trimmed != "", do: {:ok, trimmed}, else: {:error, "empty diag response"}
   end
 
-  defp resolve_connection_from_env_or_macos_defaults do
+  @doc false
+  def resolve_connection do
     env_url = System.get_env("RELAY_URL") || ""
     env_secret = System.get_env("TB_SECRET") || ""
     env_pin = System.get_env("TB_TLS_PIN") || ""

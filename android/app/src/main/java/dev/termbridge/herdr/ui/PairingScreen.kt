@@ -71,6 +71,8 @@ fun PairingScreen(
     canNavigateBack: Boolean,
     updateState: AndroidUpdateState,
     remoteDiagEnabled: Boolean,
+    phoneUseEnabled: Boolean,
+    phoneUseAccessibilityActive: Boolean,
     diagHostId: String,
     onBack: () -> Unit,
     onScanQr: () -> Unit,
@@ -82,6 +84,8 @@ fun PairingScreen(
     onDisconnect: () -> Unit,
     onCheckUpdate: () -> Unit,
     onToggleRemoteDiag: (Boolean) -> Unit,
+    onTogglePhoneUse: (Boolean) -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
     onInstallUpdate: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -597,6 +601,62 @@ fun PairingScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
+                            text = "远程手机操控（无障碍 AX 树）",
+                            color = HerdrColors.TextPrimary,
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        val phoneUseStatus = when {
+                            !phoneUseEnabled -> "默认关闭 · 开启后同房间 Mac 可通过 tb phone 快速精准操作，无需截屏，支持外网/5G"
+                            phoneUseAccessibilityActive -> "已就绪 · 后台加密连接在线 ($diagHostId) · 可在通知栏随时一键停止"
+                            else -> "开关已开启，请点下方按钮在系统无障碍中启用「TermBridge 远程操控」"
+                        }
+                        Text(
+                            text = phoneUseStatus,
+                            color = when {
+                                phoneUseEnabled && phoneUseAccessibilityActive -> HerdrColors.Green
+                                phoneUseEnabled -> HerdrColors.Accent
+                                else -> HerdrColors.TextSecondary
+                            },
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                        )
+                    }
+                    Switch(
+                        checked = phoneUseEnabled,
+                        onCheckedChange = onTogglePhoneUse,
+                    )
+                }
+                OutlinedButton(
+                    onClick = onOpenAccessibilitySettings,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        if (phoneUseAccessibilityActive) {
+                            "无障碍服务已运行（查看系统无障碍设置）"
+                        } else {
+                            "前往系统无障碍设置（开启 TermBridge 远程操控）"
+                        }
+                    )
+                }
+            }
+        }
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = HerdrColors.Surface),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
                             text = "远程诊断日志（只读脱敏）",
                             color = HerdrColors.TextPrimary,
                             fontSize = 14.5.sp,
@@ -604,7 +664,7 @@ fun PairingScreen(
                         )
                         Text(
                             text = if (remoteDiagEnabled) {
-                                "允许同房间 Mac 通过 tb-diag 拉取日志 ($diagHostId)"
+                                "允许同房间 Mac 通过 tb diag 拉取日志 ($diagHostId)"
                             } else {
                                 "已关闭远程拉取，仅保留本机日志查看"
                             },
