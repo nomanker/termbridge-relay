@@ -9,6 +9,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
@@ -45,9 +47,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -118,19 +125,31 @@ fun RadialQuickSwitcherOverlay(
 
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
+    val coroutineScope = rememberCoroutineScope()
     val imeVisible = WindowInsets.ime.getBottom(density) > 0
 
     var expanded by remember { mutableStateOf(false) }
+    var recentFanActive by remember { mutableStateOf(false) }
+    var hoveredRecentIdx by remember { mutableIntStateOf(-1) }
+    var recentFingerPos by remember { mutableStateOf<Offset?>(null) }
 
     // Automatically close wheel if keyboard pops up while collapsed/expanded
     LaunchedEffect(imeVisible) {
-        if (imeVisible && expanded) {
-            expanded = false
+        if (imeVisible) {
+            if (expanded) expanded = false
+            if (recentFanActive) {
+                recentFanActive = false
+                hoveredRecentIdx = -1
+                recentFingerPos = null
+            }
         }
     }
 
-    BackHandler(enabled = expanded) {
+    BackHandler(enabled = expanded || recentFanActive) {
         expanded = false
+        recentFanActive = false
+        hoveredRecentIdx = -1
+        recentFingerPos = null
     }
 
     val envSlots = remember(
@@ -196,6 +215,31 @@ fun RadialQuickSwitcherOverlay(
         animationSpec = tween(durationMillis = 210, easing = FastOutSlowInEasing),
         label = "radial_wheel_open",
     )
+
+    val recentFanProgress by animateFloatAsState(
+        targetValue = if (recentFanActive) 1f else 0f,
+        animationSpec = tween(durationMillis = 140, easing = FastOutSlowInEasing),
+        label = "recent_fan_open",
+    )
+
+    val currentPaneIdentity = state.paneViewer?.let {
+        "${state.activeProfileId}::${it.host.hostId}::${it.pane.paneId}"
+    }
+    val top3Recent = remember(state.recentTabs, currentPaneIdentity) {
+        state.recentTabs.filterNot { it.identityKey == currentPaneIdentity }.take(3)
+    }
+    val recentAngles = remember(top3Recent.size) {
+        when (top3Recent.size) {
+            1 -> listOf(0f)
+            2 -> listOf(-32f, 32f)
+            else -> listOf(-50f, 0f, 50f)
+        }
+    }
+
+    val stateRef by rememberUpdatedState(state)
+    val top3RecentRef by rememberUpdatedState(top3Recent)
+    val recentAnglesRef by rememberUpdatedState(recentAngles)
+    val jumpRef by rememberUpdatedState(onJumpToTab)
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val widthPx = with(density) { maxWidth.toPx() }
@@ -665,59 +709,262 @@ fun RadialQuickSwitcherOverlay(
                 }
             }
         } else if (!imeVisible) {
-            // Fixed edge-docked floating radial orb (stationary — tap only, never drifts)
+            // Fixed edge-docked floating radial orb:
+            // - Short tap -> opens full 3-ring concentric radial wheel
+            // - Long-press (180ms) or drag left -> blooms Recent-3 quick fan; slide onto any of the 3 & release to switch!
             val orbSize = 46.dp
             val orbSizePx = with(density) { orbSize.toPx() }
             val tuckPx = with(density) { 4.dp.toPx() }
+            val dragTriggerPx = with(density) { 14.dp.toPx() }
+            val selectMinDistPx = with(density) { 48.dp.toPx() }
+            val rRecentFull = with(density) { 148.dp.toPx() }
 
             val restX = widthPx - orbSizePx + tuckPx
             val restY = (heightPx * fixedYFraction - orbSizePx / 2f)
                 .coerceIn(heightPx * 0.16f, heightPx * 0.84f - orbSizePx)
+            val fanAnchorX = widthPx
+            val fanAnchorY = restY + orbSizePx / 2f
+
+            val restXRef by rememberUpdatedState(restX)
+            val restYRef by rememberUpdatedState(restY)
+            val fanAnchorXRef by rememberUpdatedState(fanAnchorX)
+            val fanAnchorYRef by rememberUpdatedState(fanAnchorY)
+
+            // Recent-3 Quick Fan overlay (renders behind the fixed orb so the orb's gesture never cancels)
+            if (recentFanActive || recentFanProgress > 0.01f) {
+                val rNow = rRecentFull * recentFanProgress
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .alpha(recentFanProgress)
+                        .background(Color(0x9905080D)),
+                ) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val center = Offset(fanAnchorX, fanAnchorY)
+                        if (rNow > 4f) {
+                            drawCircle(
+                                brush = Brush.radialGradient(
+                                    colors = listOf(
+                                        HerdrColors.Accent.copy(alpha = 0.24f),
+                                        HerdrColors.Surface.copy(alpha = 0.45f),
+                                        Color.Transparent,
+                                    ),
+                                    center = center,
+                                    radius = rNow + 80f,
+                                ),
+                                radius = rNow + 80f,
+                                center = center,
+                            )
+                            drawArc(
+                                color = HerdrColors.Accent.copy(alpha = 0.55f),
+                                startAngle = 114f,
+                                sweepAngle = 132f,
+                                useCenter = false,
+                                topLeft = Offset(fanAnchorX - rNow, fanAnchorY - rNow),
+                                size = Size(rNow * 2f, rNow * 2f),
+                                style = Stroke(
+                                    width = 1.6.dp.toPx(),
+                                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 10f)),
+                                    cap = StrokeCap.Round,
+                                ),
+                            )
+                            if (hoveredRecentIdx in recentAngles.indices) {
+                                val targetPos = polarToOffset(fanAnchorX, fanAnchorY, rNow, recentAngles[hoveredRecentIdx])
+                                drawLine(
+                                    color = HerdrColors.Green.copy(alpha = 0.92f),
+                                    start = center,
+                                    end = targetPos,
+                                    strokeWidth = 3.dp.toPx(),
+                                    cap = StrokeCap.Round,
+                                )
+                            }
+                            val fp = recentFingerPos
+                            if (fp != null) {
+                                val dotColor = if (hoveredRecentIdx >= 0) HerdrColors.Green else HerdrColors.Accent
+                                drawCircle(color = dotColor.copy(alpha = 0.28f), radius = 16.dp.toPx(), center = fp)
+                                drawCircle(color = dotColor, radius = 4.5.dp.toPx(), center = fp)
+                            }
+                        }
+                    }
+
+                    if (top3Recent.isEmpty()) {
+                        val pos = polarToOffset(fanAnchorX, fanAnchorY, rNow, 0f)
+                        RadialNodePill(
+                            centerX = pos.x,
+                            centerY = pos.y,
+                            screenWidthPx = widthPx,
+                            title = "暂无最近会话",
+                            subtitle = "轻点浮球展开完整圆盘",
+                            badge = null,
+                            accentColor = HerdrColors.Accent,
+                            selected = false,
+                            isLiveCurrent = false,
+                            maxWidthDp = 156,
+                            onClick = {},
+                        )
+                    } else {
+                        top3Recent.forEachIndexed { idx, entry ->
+                            val angle = recentAngles.getOrElse(idx) { 0f }
+                            val pos = polarToOffset(fanAnchorX, fanAnchorY, rNow, angle)
+                            val isHovered = idx == hoveredRecentIdx
+                            RadialNodePill(
+                                centerX = pos.x,
+                                centerY = pos.y,
+                                screenWidthPx = widthPx,
+                                title = "${entry.profileName} · ${entry.title}",
+                                subtitle = if (isHovered) "松手切回 · ${entry.workspaceLabel}" else entry.workspaceLabel,
+                                badge = null,
+                                statusDotColor = if (isHovered) HerdrColors.Green else HerdrColors.Accent,
+                                accentColor = HerdrColors.Green,
+                                selected = isHovered,
+                                isLiveCurrent = false,
+                                maxWidthDp = 168,
+                                onClick = {},
+                            )
+                        }
+                    }
+                }
+            }
 
             Surface(
-                color = HerdrColors.SurfaceElevated.copy(alpha = 0.88f),
+                color = HerdrColors.SurfaceElevated.copy(alpha = 0.90f),
                 shape = CircleShape,
-                border = BorderStroke(1.5.dp, HerdrColors.Accent.copy(alpha = 0.78f)),
+                border = BorderStroke(
+                    width = if (recentFanActive) 1.8.dp else 1.5.dp,
+                    color = if (hoveredRecentIdx >= 0) HerdrColors.Green else HerdrColors.Accent.copy(alpha = 0.80f),
+                ),
                 shadowElevation = 8.dp,
                 modifier = Modifier
                     .offset { IntOffset(restX.roundToInt(), restY.roundToInt()) }
                     .size(orbSize)
-                    .clip(CircleShape)
-                    .clickable {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        expanded = true
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            down.consume()
+                            val startLocal = down.position
+                            var released = false
+                            var fanActivated = false
+                            var currentHover = -1
+
+                            val holdJob = coroutineScope.launch {
+                                delay(180L)
+                                if (!released && !fanActivated) {
+                                    fanActivated = true
+                                    recentFanActive = true
+                                    hoveredRecentIdx = -1
+                                    recentFingerPos = Offset(restXRef + startLocal.x, restYRef + startLocal.y)
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                            }
+
+                            try {
+                                while (true) {
+                                    val ev = awaitPointerEvent()
+                                    val primary = ev.changes.firstOrNull { it.id == down.id } ?: ev.changes.firstOrNull()
+                                    if (primary == null || !primary.pressed) {
+                                        primary?.consume()
+                                        break
+                                    }
+                                    primary.consume()
+
+                                    val dxLocal = primary.position.x - startLocal.x
+                                    val dyLocal = primary.position.y - startLocal.y
+                                    val inwardMove = -dxLocal
+
+                                    if (!fanActivated && (inwardMove >= dragTriggerPx || hypot(dxLocal, dyLocal) >= dragTriggerPx * 1.4f)) {
+                                        holdJob.cancel()
+                                        fanActivated = true
+                                        recentFanActive = true
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+
+                                    if (fanActivated) {
+                                        val rootPos = Offset(restXRef + primary.position.x, restYRef + primary.position.y)
+                                        recentFingerPos = rootPos
+                                        val dx = rootPos.x - fanAnchorXRef
+                                        val dy = rootPos.y - fanAnchorYRef
+                                        val dist = hypot(dx, dy)
+                                        val list = top3RecentRef
+                                        val angles = recentAnglesRef
+
+                                        val nextHover = if (dist >= selectMinDistPx && list.isNotEmpty()) {
+                                            val relDeg = Math.toDegrees(atan2(dy.toDouble(), (-dx).toDouble())).toFloat()
+                                            angles.indices.minByOrNull { abs(angles[it] - relDeg) } ?: -1
+                                        } else {
+                                            -1
+                                        }
+                                        if (nextHover != currentHover) {
+                                            currentHover = nextHover
+                                            hoveredRecentIdx = nextHover
+                                            if (nextHover >= 0) {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            }
+                                        }
+                                    }
+                                }
+                            } finally {
+                                released = true
+                                holdJob.cancel()
+                            }
+
+                            recentFanActive = false
+                            hoveredRecentIdx = -1
+                            recentFingerPos = null
+
+                            if (fanActivated) {
+                                val list = top3RecentRef
+                                if (currentHover in list.indices) {
+                                    val entry = list[currentHover]
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    val pane = findCachedPane(stateRef, entry) ?: entry.toPlaceholderPane()
+                                    jumpRef(entry.profileId, entry.hostId, entry.hostName, pane)
+                                }
+                            } else {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                expanded = true
+                            }
+                        }
                     },
             ) {
                 Box(contentAlignment = Alignment.Center) {
-                    // Crisp 3-ring concentric dial glyph
-                    Canvas(modifier = Modifier.size(24.dp)) {
-                        val c = Offset(size.width / 2f, size.height / 2f)
-                        val stroke = Stroke(width = 1.9.dp.toPx(), cap = StrokeCap.Round)
-                        val start = 125f
-                        val sweep = 110f
-                        drawArc(
-                            color = HerdrColors.Green,
-                            startAngle = start,
-                            sweepAngle = sweep,
-                            useCenter = false,
-                            topLeft = Offset(1f, 1f),
-                            size = Size(size.width - 2f, size.height - 2f),
-                            style = stroke,
+                    if (recentFanActive) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "取消",
+                            tint = HerdrColors.TextPrimary,
+                            modifier = Modifier.size(19.dp),
                         )
-                        drawArc(
-                            color = HerdrColors.Purple,
-                            startAngle = start,
-                            sweepAngle = sweep,
-                            useCenter = false,
-                            topLeft = Offset(size.width * 0.19f, size.height * 0.19f),
-                            size = Size(size.width * 0.62f, size.height * 0.62f),
-                            style = stroke,
-                        )
-                        drawCircle(
-                            color = HerdrColors.Accent,
-                            radius = 3.2.dp.toPx(),
-                            center = c,
-                        )
+                    } else {
+                        // Crisp 3-ring concentric dial glyph
+                        Canvas(modifier = Modifier.size(24.dp)) {
+                            val c = Offset(size.width / 2f, size.height / 2f)
+                            val stroke = Stroke(width = 1.9.dp.toPx(), cap = StrokeCap.Round)
+                            val start = 125f
+                            val sweep = 110f
+                            drawArc(
+                                color = HerdrColors.Green,
+                                startAngle = start,
+                                sweepAngle = sweep,
+                                useCenter = false,
+                                topLeft = Offset(1f, 1f),
+                                size = Size(size.width - 2f, size.height - 2f),
+                                style = stroke,
+                            )
+                            drawArc(
+                                color = HerdrColors.Purple,
+                                startAngle = start,
+                                sweepAngle = sweep,
+                                useCenter = false,
+                                topLeft = Offset(size.width * 0.19f, size.height * 0.19f),
+                                size = Size(size.width * 0.62f, size.height * 0.62f),
+                                style = stroke,
+                            )
+                            drawCircle(
+                                color = HerdrColors.Accent,
+                                radius = 3.2.dp.toPx(),
+                                center = c,
+                            )
+                        }
                     }
                 }
             }
