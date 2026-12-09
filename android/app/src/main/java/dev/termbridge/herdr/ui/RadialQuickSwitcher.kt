@@ -101,6 +101,13 @@ private data class PlacedWheelItem<T>(
     val angleDeg: Float,
 )
 
+private enum class SlideStage {
+    CENTER,
+    ENV,
+    WORKSPACE,
+    TAB,
+}
+
 private data class WheelGeometry(
     val widthPx: Float,
     val heightPx: Float,
@@ -115,13 +122,21 @@ private data class WheelGeometry(
 )
 
 /**
- * Fixed edge-docked single-stroke radial quick switcher:
- * Press & hold the fixed orb -> wheel blooms immediately -> slide finger across
- * Inner Ring (Environment) -> Middle Ring (Workspace) -> Outer Ring (Tab) -> release
- * to jump directly across environments in one continuous thumb motion (zero taps!).
+ * Fixed edge-docked progressive stage-locked radial quick switcher:
  *
- * A quick tap on the orb still opens sticky tap-mode (for Recent chips, Refresh, or
- * repositioning left/right/up/down).
+ * Press & hold the fixed orb -> slide outward through 3 locked stages:
+ *   1. Stage ENV: shows all Environments/Machines on the inner ring.
+ *      Push outward past the inner boundary -> LOCKS the chosen machine and
+ *      HIDES all other machines on that ring so sweeping to any Workspace never
+ *      accidentally switches machines.
+ *   2. Stage WORKSPACE: shows ONLY the 1 locked machine + all its Workspaces on
+ *      the middle ring. Push outward past the middle boundary -> LOCKS the chosen
+ *      Workspace and HIDES all other Workspaces.
+ *   3. Stage TAB: shows ONLY the 1 locked machine + 1 locked Workspace + all its
+ *      Tabs on the outer ring. Release on any Tab -> direct cross-environment jump!
+ *
+ * Pulling your finger back inward smoothly unlocks the previous stage (with hysteresis)
+ * so sibling items reappear immediately if you want to change your mind.
  */
 @Composable
 fun RadialQuickSwitcherOverlay(
@@ -139,12 +154,14 @@ fun RadialQuickSwitcherOverlay(
 
     var expanded by remember { mutableStateOf(false) }
     var slideActive by remember { mutableStateOf(false) }
+    var slideStage by remember { mutableStateOf(SlideStage.CENTER) }
     var fingerRootPos by remember { mutableStateOf<Offset?>(null) }
 
     LaunchedEffect(imeVisible) {
         if (imeVisible && expanded) {
             expanded = false
             slideActive = false
+            slideStage = SlideStage.CENTER
             fingerRootPos = null
         }
     }
@@ -152,6 +169,7 @@ fun RadialQuickSwitcherOverlay(
     BackHandler(enabled = expanded) {
         expanded = false
         slideActive = false
+        slideStage = SlideStage.CENTER
         fingerRootPos = null
     }
 
@@ -184,6 +202,7 @@ fun RadialQuickSwitcherOverlay(
             ?: ""
         hoveredPaneId = null
         hoveredUncachedEnv = false
+        slideStage = SlideStage.CENTER
         envScroll = 0f
         wsScroll = 0f
         tabScroll = 0f
@@ -211,9 +230,39 @@ fun RadialQuickSwitcherOverlay(
     val clampedWsScroll = wsScroll.coerceIn(0f, maxOf(0, workspaces.size - maxWsVisible).toFloat())
     val clampedTabScroll = tabScroll.coerceIn(0f, maxOf(0, tabs.size - maxTabVisible).toFloat())
 
-    val visibleEnvs = visibleWindow(envSlots, clampedEnvScroll, maxEnvVisible)
-    val visibleWs = visibleWindow(workspaces, clampedWsScroll, maxWsVisible)
-    val visibleTabs = visibleWindow(tabs, clampedTabScroll, maxTabVisible)
+    val fullVisibleEnvs = visibleWindow(envSlots, clampedEnvScroll, maxEnvVisible)
+    val fullVisibleWs = visibleWindow(workspaces, clampedWsScroll, maxWsVisible)
+    val fullVisibleTabs = visibleWindow(tabs, clampedTabScroll, maxTabVisible)
+
+    // Progressive stage-locked visibility during slide gesture:
+    // - Once ENV is locked (WORKSPACE or TAB stage), hide all sibling environments!
+    // - Once WORKSPACE is locked (TAB stage), hide all sibling workspaces!
+    // - While still in CENTER or ENV stage, only show the inner ENV ring so outer rings don't distract.
+    val displayedEnvs = remember(slideActive, slideStage, fullVisibleEnvs, selectedEnv) {
+        if (slideActive && (slideStage == SlideStage.WORKSPACE || slideStage == SlideStage.TAB)) {
+            fullVisibleEnvs.filter { it.item.key == selectedEnv.key }
+                .ifEmpty { listOf(PlacedWheelItem(selectedEnv, 0f)) }
+        } else {
+            fullVisibleEnvs
+        }
+    }
+
+    val showWsRing = !slideActive || slideStage == SlideStage.WORKSPACE || slideStage == SlideStage.TAB
+    val displayedWs = remember(slideActive, slideStage, fullVisibleWs, selectedWs) {
+        when {
+            !showWsRing -> emptyList()
+            slideActive && slideStage == SlideStage.TAB -> {
+                selectedWs?.let { ws ->
+                    fullVisibleWs.filter { it.item.workspaceId == ws.workspaceId }
+                        .ifEmpty { listOf(PlacedWheelItem(ws, 0f)) }
+                } ?: emptyList()
+            }
+            else -> fullVisibleWs
+        }
+    }
+
+    val showTabRing = !slideActive || slideStage == SlideStage.TAB
+    val displayedTabs = if (showTabRing) fullVisibleTabs else emptyList()
 
     val openProgress by animateFloatAsState(
         targetValue = if (expanded) 1f else 0f,
@@ -238,9 +287,9 @@ fun RadialQuickSwitcherOverlay(
 
         val padOppPx = with(density) { 54.dp.toPx() }
         val maxR = minOf(widthPx - padOppPx, heightPx * 0.43f).coerceAtLeast(with(density) { 240.dp.toPx() })
-        val fullREnv = maxR * 0.33f
-        val fullRWs = maxR * 0.63f
-        val fullRTab = maxR * 0.94f
+        val fullREnv = maxR * 0.30f
+        val fullRWs = maxR * 0.60f
+        val fullRTab = maxR * 0.92f
 
         val geom = WheelGeometry(
             widthPx = widthPx,
@@ -258,10 +307,11 @@ fun RadialQuickSwitcherOverlay(
         // Always-fresh refs for uninterrupted pointerInput(Unit) continuous slide gesture
         val geomRef by rememberUpdatedState(geom)
         val expandedRef by rememberUpdatedState(expanded)
+        val slideStageRef by rememberUpdatedState(slideStage)
         val envSlotsRef by rememberUpdatedState(envSlots)
-        val visibleEnvsRef by rememberUpdatedState(visibleEnvs)
-        val visibleWsRef by rememberUpdatedState(visibleWs)
-        val visibleTabsRef by rememberUpdatedState(visibleTabs)
+        val fullVisibleEnvsRef by rememberUpdatedState(fullVisibleEnvs)
+        val fullVisibleWsRef by rememberUpdatedState(fullVisibleWs)
+        val fullVisibleTabsRef by rememberUpdatedState(fullVisibleTabs)
         val selectedEnvRef by rememberUpdatedState(selectedEnv)
         val selectedWsRef by rememberUpdatedState(selectedWs)
         val hoveredTabRef by rememberUpdatedState(hoveredTab)
@@ -273,7 +323,7 @@ fun RadialQuickSwitcherOverlay(
         val switchProfileRef by rememberUpdatedState(onSwitchProfileOnly)
         val jumpToTabRef by rememberUpdatedState(onJumpToTab)
 
-        // 1. Expanded Concentric Wheel Layer (renders BEHIND the fixed orb so orb's gesture never interrupts)
+        // 1. Expanded Concentric Wheel Layer (behind fixed orb)
         if (expanded || openProgress > 0.01f) {
             val rEnv = fullREnv * openProgress
             val rWs = fullRWs * openProgress
@@ -281,12 +331,12 @@ fun RadialQuickSwitcherOverlay(
             val fanHalfDeg = 74f
             val baseAngleDeg = if (dockRight) 180f else 0f
 
-            val selectedEnvAngle = visibleEnvs.firstOrNull { it.item.key == selectedEnv.key }?.angleDeg
+            val selectedEnvAngle = displayedEnvs.firstOrNull { it.item.key == selectedEnv.key }?.angleDeg
             val selectedWsAngle = selectedWs?.let { ws ->
-                visibleWs.firstOrNull { it.item.workspaceId == ws.workspaceId }?.angleDeg
+                displayedWs.firstOrNull { it.item.workspaceId == ws.workspaceId }?.angleDeg
             }
             val hoveredTabAngle = hoveredTab?.let { pane ->
-                visibleTabs.firstOrNull { it.item.paneId == pane.paneId }?.angleDeg
+                displayedTabs.firstOrNull { it.item.paneId == pane.paneId }?.angleDeg
             }
 
             Box(
@@ -298,11 +348,11 @@ fun RadialQuickSwitcherOverlay(
                         detectTapGestures {
                             expanded = false
                             slideActive = false
+                            slideStage = SlideStage.CENTER
                             fingerRootPos = null
                         }
                     }
             ) {
-                // Concentric rings + active ray + finger cursor indicator
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val center = Offset(anchorX, anchorY)
                     val startSweep = baseAngleDeg - fanHalfDeg - 6f
@@ -324,31 +374,55 @@ fun RadialQuickSwitcherOverlay(
                         )
                     }
 
-                    val ringStyle = Stroke(
+                    val dashedStroke = Stroke(
                         width = 1.5.dp.toPx(),
                         pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 10f)),
                         cap = StrokeCap.Round,
                     )
+                    val activeStroke = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round)
 
-                    listOf(
-                        rEnv to HerdrColors.Accent.copy(alpha = 0.55f),
-                        rWs to HerdrColors.Purple.copy(alpha = 0.45f),
-                        rTab to HerdrColors.Green.copy(alpha = 0.50f),
-                    ).forEach { (r, color) ->
-                        if (r > 4f) {
-                            drawArc(
-                                color = color,
-                                startAngle = startSweep,
-                                sweepAngle = sweepSpan,
-                                useCenter = false,
-                                topLeft = Offset(anchorX - r, anchorY - r),
-                                size = Size(r * 2f, r * 2f),
-                                style = ringStyle,
-                            )
-                        }
+                    // Ring 1 arc (Env)
+                    if (rEnv > 4f) {
+                        val envActive = !slideActive || slideStage == SlideStage.ENV
+                        drawArc(
+                            color = HerdrColors.Accent.copy(alpha = if (envActive) 0.72f else 0.22f),
+                            startAngle = startSweep,
+                            sweepAngle = sweepSpan,
+                            useCenter = false,
+                            topLeft = Offset(anchorX - rEnv, anchorY - rEnv),
+                            size = Size(rEnv * 2f, rEnv * 2f),
+                            style = if (slideActive && slideStage == SlideStage.ENV) activeStroke else dashedStroke,
+                        )
                     }
 
-                    // Active hierarchy path: Hub -> Env -> Workspace -> Hovered Tab
+                    // Ring 2 arc (Workspace)
+                    if (rWs > 4f && showWsRing) {
+                        val wsActive = !slideActive || slideStage == SlideStage.WORKSPACE
+                        drawArc(
+                            color = HerdrColors.Purple.copy(alpha = if (wsActive) 0.72f else 0.22f),
+                            startAngle = startSweep,
+                            sweepAngle = sweepSpan,
+                            useCenter = false,
+                            topLeft = Offset(anchorX - rWs, anchorY - rWs),
+                            size = Size(rWs * 2f, rWs * 2f),
+                            style = if (slideActive && slideStage == SlideStage.WORKSPACE) activeStroke else dashedStroke,
+                        )
+                    }
+
+                    // Ring 3 arc (Tab)
+                    if (rTab > 4f && showTabRing) {
+                        drawArc(
+                            color = HerdrColors.Green.copy(alpha = if (slideStage == SlideStage.TAB) 0.78f else 0.45f),
+                            startAngle = startSweep,
+                            sweepAngle = sweepSpan,
+                            useCenter = false,
+                            topLeft = Offset(anchorX - rTab, anchorY - rTab),
+                            size = Size(rTab * 2f, rTab * 2f),
+                            style = if (slideActive && slideStage == SlideStage.TAB) activeStroke else dashedStroke,
+                        )
+                    }
+
+                    // Glowing locked path: Hub -> Locked Env -> Locked Workspace -> Hovered Tab
                     if (selectedEnvAngle != null && rEnv > 4f) {
                         val envPos = polarToOffset(anchorX, anchorY, rEnv, selectedEnvAngle)
                         drawLine(
@@ -358,7 +432,7 @@ fun RadialQuickSwitcherOverlay(
                             strokeWidth = 2.5.dp.toPx(),
                             cap = StrokeCap.Round,
                         )
-                        if (selectedWsAngle != null && rWs > 4f) {
+                        if (showWsRing && selectedWsAngle != null && rWs > 4f) {
                             val wsPos = polarToOffset(anchorX, anchorY, rWs, selectedWsAngle)
                             drawLine(
                                 color = HerdrColors.Purple.copy(alpha = 0.85f),
@@ -367,7 +441,7 @@ fun RadialQuickSwitcherOverlay(
                                 strokeWidth = 2.5.dp.toPx(),
                                 cap = StrokeCap.Round,
                             )
-                            if (hoveredTabAngle != null && rTab > 4f) {
+                            if (showTabRing && hoveredTabAngle != null && rTab > 4f) {
                                 val tabPos = polarToOffset(anchorX, anchorY, rTab, hoveredTabAngle)
                                 drawLine(
                                     color = HerdrColors.Green.copy(alpha = 0.95f),
@@ -380,30 +454,28 @@ fun RadialQuickSwitcherOverlay(
                         }
                     }
 
-                    // Live subtle finger tracking dot while sliding
+                    // Live subtle finger indicator while sliding
                     val fp = fingerRootPos
                     if (slideActive && fp != null) {
-                        drawLine(
-                            color = Color.White.copy(alpha = 0.16f),
-                            start = center,
-                            end = fp,
-                            strokeWidth = 1.5.dp.toPx(),
-                            cap = StrokeCap.Round,
-                        )
+                        val cursorColor = when (slideStage) {
+                            SlideStage.TAB -> if (hoveredTab != null) HerdrColors.Green else HerdrColors.Green.copy(alpha = 0.65f)
+                            SlideStage.WORKSPACE -> HerdrColors.Purple
+                            else -> HerdrColors.Accent
+                        }
                         drawCircle(
-                            color = (if (hoveredTab != null) HerdrColors.Green else HerdrColors.Accent).copy(alpha = 0.35f),
+                            color = cursorColor.copy(alpha = 0.28f),
                             radius = 18.dp.toPx(),
                             center = fp,
                         )
                         drawCircle(
-                            color = if (hoveredTab != null) HerdrColors.Green else HerdrColors.Accent,
+                            color = cursorColor,
                             radius = 5.dp.toPx(),
                             center = fp,
                         )
                     }
                 }
 
-                // Top Header: Live Release-to-Jump preview OR Breadcrumb + Position Controls + Recent Chips
+                // Top Header: Stage-aware guidance & Release-to-Jump preview
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -471,13 +543,28 @@ fun RadialQuickSwitcherOverlay(
                                                 overflow = TextOverflow.Ellipsis,
                                             )
                                         }
+                                        if (slideActive && slideStage == SlideStage.TAB && selectedWs != null) {
+                                            Text(
+                                                text = "› ${selectedWs.label}",
+                                                color = HerdrColors.Purple,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    val hintText = if (slideActive) {
+                                        when (slideStage) {
+                                            SlideStage.CENTER, SlideStage.ENV -> "① 选定环境/机器后继续向外划，锁定进入下一层"
+                                            SlideStage.WORKSPACE -> "② 已锁定「${selectedEnv.profileName}」· 选 Workspace 后向外划（往回退重选机器）"
+                                            SlideStage.TAB -> "③ 已锁定「${selectedWs?.label.orEmpty()}」· 划到 Tab 松手直达（往回退重选 Workspace）"
+                                        }
+                                    } else {
+                                        "${selectedWs?.label ?: "暂无缓存"} · 按住浮球逐层向外划一笔直达"
                                     }
                                     Text(
-                                        text = if (slideActive) {
-                                            "继续向外划到 Tab 后松手直达 · 划回圆心取消"
-                                        } else {
-                                            "${selectedWs?.label ?: "暂无缓存"} · 按住浮球一划直达"
-                                        },
+                                        text = hintText,
                                         color = HerdrColors.TextPrimary,
                                         fontSize = 11.5.sp,
                                         maxLines = 1,
@@ -603,8 +690,9 @@ fun RadialQuickSwitcherOverlay(
                     }
                 }
 
-                // Ring 1 (Inner): Environments / Hosts
-                for (placed in visibleEnvs) {
+                // Ring 1 (Inner): Environments / Hosts (ONLY locked one shown once stage >= WORKSPACE!)
+                val envLocked = slideActive && (slideStage == SlideStage.WORKSPACE || slideStage == SlideStage.TAB)
+                for (placed in displayedEnvs) {
                     val slot = placed.item
                     val isSelected = slot.key == selectedEnv.key
                     val pos = polarToOffset(anchorX, anchorY, rEnv, placed.angleDeg)
@@ -618,6 +706,7 @@ fun RadialQuickSwitcherOverlay(
                         accentColor = HerdrColors.Accent,
                         selected = isSelected,
                         isLiveCurrent = slot.isCurrent,
+                        dimmed = envLocked,
                         maxWidthDp = 96,
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -631,89 +720,95 @@ fun RadialQuickSwitcherOverlay(
                     )
                 }
 
-                // Ring 2 (Middle): Workspaces
-                if (visibleWs.isNotEmpty()) {
-                    for (placed in visibleWs) {
-                        val ws = placed.item
-                        val isSelected = ws.workspaceId == selectedWs?.workspaceId
-                        val isCurrentWs = selectedEnv.isCurrent && state.paneViewer?.pane?.workspaceId == ws.workspaceId
-                        val pos = polarToOffset(anchorX, anchorY, rWs, placed.angleDeg)
+                // Ring 2 (Middle): Workspaces (shown only once stage >= WORKSPACE; ONLY locked one shown in TAB stage!)
+                if (showWsRing) {
+                    val wsLocked = slideActive && slideStage == SlideStage.TAB
+                    if (displayedWs.isNotEmpty()) {
+                        for (placed in displayedWs) {
+                            val ws = placed.item
+                            val isSelected = ws.workspaceId == selectedWs?.workspaceId
+                            val isCurrentWs = selectedEnv.isCurrent && state.paneViewer?.pane?.workspaceId == ws.workspaceId
+                            val pos = polarToOffset(anchorX, anchorY, rWs, placed.angleDeg)
+                            RadialNodePill(
+                                centerX = pos.x,
+                                centerY = pos.y,
+                                screenWidthPx = widthPx,
+                                title = ws.label,
+                                subtitle = null,
+                                badge = ws.panes.size.toString(),
+                                accentColor = HerdrColors.Purple,
+                                selected = isSelected,
+                                isLiveCurrent = isCurrentWs,
+                                dimmed = wsLocked,
+                                maxWidthDp = 112,
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    selectedWorkspaceId = ws.workspaceId
+                                    hoveredPaneId = null
+                                    tabScroll = 0f
+                                },
+                            )
+                        }
+                    } else {
+                        val pos = polarToOffset(anchorX, anchorY, rWs, 0f)
+                        val loading = selectedEnv.profileId in state.previewingProfileIds
                         RadialNodePill(
                             centerX = pos.x,
                             centerY = pos.y,
                             screenWidthPx = widthPx,
-                            title = ws.label,
-                            subtitle = null,
-                            badge = ws.panes.size.toString(),
-                            accentColor = HerdrColors.Purple,
-                            selected = isSelected,
-                            isLiveCurrent = isCurrentWs,
-                            maxWidthDp = 112,
+                            title = if (loading) "同步中..." else "松手切换环境",
+                            subtitle = if (loading) "正在拉取工作区" else "尚无缓存目录",
+                            badge = null,
+                            accentColor = HerdrColors.Amber,
+                            selected = hoveredUncachedEnv,
+                            isLiveCurrent = false,
+                            maxWidthDp = 128,
                             onClick = {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                selectedWorkspaceId = ws.workspaceId
-                                hoveredPaneId = null
-                                tabScroll = 0f
+                                if (!loading) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    expanded = false
+                                    onSwitchProfileOnly(selectedEnv.profileId)
+                                }
                             },
                         )
                     }
-                } else {
-                    val pos = polarToOffset(anchorX, anchorY, rWs, 0f)
-                    val loading = selectedEnv.profileId in state.previewingProfileIds
-                    RadialNodePill(
-                        centerX = pos.x,
-                        centerY = pos.y,
-                        screenWidthPx = widthPx,
-                        title = if (loading) "同步中..." else "松手切换环境",
-                        subtitle = if (loading) "正在拉取工作区" else "尚无缓存目录",
-                        badge = null,
-                        accentColor = HerdrColors.Amber,
-                        selected = hoveredUncachedEnv,
-                        isLiveCurrent = false,
-                        maxWidthDp = 128,
-                        onClick = {
-                            if (!loading) {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                expanded = false
-                                onSwitchProfileOnly(selectedEnv.profileId)
-                            }
-                        },
-                    )
                 }
 
-                // Ring 3 (Outer): Tabs / Panes
-                for (placed in visibleTabs) {
-                    val pane = placed.item
-                    val isHovered = hoveredPaneId == pane.paneId
-                    val isCurrentPane = selectedEnv.isCurrent && state.paneViewer?.pane?.paneId == pane.paneId
-                    val pos = polarToOffset(anchorX, anchorY, rTab, placed.angleDeg)
-                    val dotColor = paneStatusColor(pane.status)
-                    RadialNodePill(
-                        centerX = pos.x,
-                        centerY = pos.y,
-                        screenWidthPx = widthPx,
-                        title = pane.displayTitle,
-                        subtitle = pane.agent?.takeIf { !it.equals(pane.displayTitle, ignoreCase = true) },
-                        badge = null,
-                        statusDotColor = dotColor,
-                        accentColor = HerdrColors.Green,
-                        selected = isHovered,
-                        isLiveCurrent = isCurrentPane,
-                        maxWidthDp = 124,
-                        onClick = {
-                            val targetHostId = selectedEnv.hostId
-                            if (targetHostId != null) {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                expanded = false
-                                onJumpToTab(
-                                    selectedEnv.profileId,
-                                    targetHostId,
-                                    selectedEnv.hostName ?: targetHostId,
-                                    pane,
-                                )
-                            }
-                        },
-                    )
+                // Ring 3 (Outer): Tabs / Panes (shown once stage == TAB or in sticky tap mode)
+                if (showTabRing) {
+                    for (placed in displayedTabs) {
+                        val pane = placed.item
+                        val isHovered = hoveredPaneId == pane.paneId
+                        val isCurrentPane = selectedEnv.isCurrent && state.paneViewer?.pane?.paneId == pane.paneId
+                        val pos = polarToOffset(anchorX, anchorY, rTab, placed.angleDeg)
+                        val dotColor = paneStatusColor(pane.status)
+                        RadialNodePill(
+                            centerX = pos.x,
+                            centerY = pos.y,
+                            screenWidthPx = widthPx,
+                            title = pane.displayTitle,
+                            subtitle = pane.agent?.takeIf { !it.equals(pane.displayTitle, ignoreCase = true) },
+                            badge = null,
+                            statusDotColor = dotColor,
+                            accentColor = HerdrColors.Green,
+                            selected = isHovered,
+                            isLiveCurrent = isCurrentPane,
+                            maxWidthDp = 124,
+                            onClick = {
+                                val targetHostId = selectedEnv.hostId
+                                if (targetHostId != null) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    expanded = false
+                                    onJumpToTab(
+                                        selectedEnv.profileId,
+                                        targetHostId,
+                                        selectedEnv.hostName ?: targetHostId,
+                                        pane,
+                                    )
+                                }
+                            },
+                        )
+                    }
                 }
 
                 // Bottom ring legend
@@ -725,14 +820,14 @@ fun RadialQuickSwitcherOverlay(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    RingLegendDot(HerdrColors.Accent, "内环: 环境")
-                    RingLegendDot(HerdrColors.Purple, "中环: Workspace")
-                    RingLegendDot(HerdrColors.Green, "外环: 松手进 Tab")
+                    RingLegendDot(HerdrColors.Accent, "① 环境/机器")
+                    RingLegendDot(HerdrColors.Purple, "② Workspace")
+                    RingLegendDot(HerdrColors.Green, "③ Tab 松手直达")
                 }
             }
         }
 
-        // 2. Fixed Edge-Docked Floating Orb (ALWAYS mounted when !imeVisible so press->slide->release never cancels!)
+        // 2. Fixed Edge-Docked Floating Orb (ALWAYS mounted when !imeVisible so slide gesture never cancels!)
         if (!imeVisible) {
             val tapSlopPx = with(density) { 16.dp.toPx() }
 
@@ -754,20 +849,19 @@ fun RadialQuickSwitcherOverlay(
 
                             val wasAlreadyExpanded = expandedRef
                             if (wasAlreadyExpanded) {
-                                // Tapping hub while already open in sticky mode closes it
                                 while (true) {
                                     val ev = awaitPointerEvent()
                                     if (ev.changes.none { it.pressed }) break
                                 }
                                 expanded = false
                                 slideActive = false
+                                slideStage = SlideStage.CENTER
                                 fingerRootPos = null
                                 hoveredPaneId = null
                                 hoveredUncachedEnv = false
                                 return@awaitEachGesture
                             }
 
-                            // Immediately bloom the wheel on touch-down!
                             val downTimeMs = System.currentTimeMillis()
                             val downLocal = down.position
                             var maxDistMoved = 0f
@@ -776,6 +870,7 @@ fun RadialQuickSwitcherOverlay(
                             initSelRef()
                             expanded = true
                             slideActive = true
+                            slideStage = SlideStage.ENV
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
 
                             val g0 = geomRef
@@ -803,25 +898,75 @@ fun RadialQuickSwitcherOverlay(
                                 val inwardX = if (g.dockRight) -dx else dx
                                 val relAngleDeg = Math.toDegrees(atan2(dy.toDouble(), inwardX.toDouble())).toFloat()
 
-                                val innerMin = g.rEnv * 0.48f
-                                val envToWsBoundary = (g.rEnv + g.rWs) * 0.5f
-                                val wsToTabBoundary = (g.rWs + g.rTab) * 0.5f
-                                val nowMs = System.currentTimeMillis()
+                                // Hysteresis thresholds prevent flickering at ring boundaries:
+                                // Forward lock thresholds are midway between rings;
+                                // Backward unlock thresholds require pulling slightly closer inward.
+                                val centerDeadzone = g.rEnv * 0.44f
+                                val lockEnvThreshold = (g.rEnv + g.rWs) * 0.50f
+                                val unlockEnvThreshold = g.rEnv * 1.12f
+                                val lockWsThreshold = (g.rWs + g.rTab) * 0.50f
+                                val unlockWsThreshold = g.rWs * 1.06f
 
-                                when {
-                                    dist < innerMin -> {
-                                        // Center cancel deadzone
+                                val curStage = slideStageRef
+                                val nextStage = when (curStage) {
+                                    SlideStage.CENTER -> when {
+                                        dist >= lockEnvThreshold -> SlideStage.WORKSPACE
+                                        dist >= centerDeadzone -> SlideStage.ENV
+                                        else -> SlideStage.CENTER
+                                    }
+
+                                    SlideStage.ENV -> when {
+                                        dist < centerDeadzone -> SlideStage.CENTER
+                                        dist >= lockEnvThreshold -> SlideStage.WORKSPACE
+                                        else -> SlideStage.ENV
+                                    }
+
+                                    SlideStage.WORKSPACE -> when {
+                                        dist < centerDeadzone -> SlideStage.CENTER
+                                        dist < unlockEnvThreshold -> SlideStage.ENV
+                                        dist >= lockWsThreshold && workspacesRef.isNotEmpty() -> SlideStage.TAB
+                                        else -> SlideStage.WORKSPACE
+                                    }
+
+                                    SlideStage.TAB -> when {
+                                        dist < centerDeadzone -> SlideStage.CENTER
+                                        dist < unlockEnvThreshold -> SlideStage.ENV
+                                        dist < unlockWsThreshold -> SlideStage.WORKSPACE
+                                        else -> SlideStage.TAB
+                                    }
+                                }
+
+                                if (nextStage != curStage) {
+                                    slideStage = nextStage
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    if (nextStage != SlideStage.TAB) {
+                                        hoveredPaneId = null
+                                    }
+                                    if (nextStage != SlideStage.WORKSPACE) {
+                                        hoveredUncachedEnv = false
+                                    }
+                                    if (nextStage == SlideStage.WORKSPACE) {
+                                        // Ensure selected workspace is valid & refresh preview for locked env
+                                        val lockedSlot = selectedEnvRef
+                                        if (selectedWsRef == null && lockedSlot.workspaces.isNotEmpty()) {
+                                            selectedWorkspaceId = lockedSlot.workspaces.first().workspaceId
+                                        }
+                                        refreshPreviewRef(lockedSlot.profileId, false)
+                                    }
+                                }
+
+                                val nowMs = System.currentTimeMillis()
+                                when (nextStage) {
+                                    SlideStage.CENTER -> {
                                         hoveredPaneId = null
                                         hoveredUncachedEnv = false
                                     }
 
-                                    dist < envToWsBoundary -> {
-                                        // Inner Ring: select Environment by nearest angle
-                                        hoveredPaneId = null
-                                        hoveredUncachedEnv = false
-                                        val envs = visibleEnvsRef
+                                    SlideStage.ENV -> {
+                                        // Only select among Environments/Machines
+                                        val envs = fullVisibleEnvsRef
                                         val nearest = envs.minByOrNull { abs(it.angleDeg - relAngleDeg) }
-                                        if (nearest != null && abs(nearest.angleDeg - relAngleDeg) <= 40f) {
+                                        if (nearest != null && abs(nearest.angleDeg - relAngleDeg) <= 44f) {
                                             val slot = nearest.item
                                             if (slot.key != selectedEnvRef.key) {
                                                 selectedEnvKey = slot.key
@@ -832,7 +977,6 @@ fun RadialQuickSwitcherOverlay(
                                                 refreshPreviewRef(slot.profileId, false)
                                             }
                                         }
-                                        // Edge auto-scroll if > maxEnvVisible
                                         if (envSlotsRef.size > maxEnvVisible && nowMs - lastScrollNudgeMs > 180L) {
                                             val maxS = (envSlotsRef.size - maxEnvVisible).toFloat()
                                             if (relAngleDeg < -62f && envScroll > 0f) {
@@ -847,16 +991,15 @@ fun RadialQuickSwitcherOverlay(
                                         }
                                     }
 
-                                    dist < wsToTabBoundary -> {
-                                        // Middle Ring: select Workspace by nearest angle
-                                        hoveredPaneId = null
-                                        val wsList = visibleWsRef
+                                    SlideStage.WORKSPACE -> {
+                                        // Machine is LOCKED! Sweep full fan freely to choose Workspace.
+                                        val wsList = fullVisibleWsRef
                                         if (wsList.isEmpty()) {
-                                            hoveredUncachedEnv = abs(relAngleDeg) <= 35f
+                                            hoveredUncachedEnv = true
                                         } else {
                                             hoveredUncachedEnv = false
                                             val nearest = wsList.minByOrNull { abs(it.angleDeg - relAngleDeg) }
-                                            if (nearest != null && abs(nearest.angleDeg - relAngleDeg) <= 38f) {
+                                            if (nearest != null) {
                                                 val ws = nearest.item
                                                 if (ws.workspaceId != selectedWsRef?.workspaceId) {
                                                     selectedWorkspaceId = ws.workspaceId
@@ -879,12 +1022,11 @@ fun RadialQuickSwitcherOverlay(
                                         }
                                     }
 
-                                    else -> {
-                                        // Outer Ring: lock onto nearest Tab (release to jump!)
-                                        hoveredUncachedEnv = false
-                                        val tList = visibleTabsRef
+                                    SlideStage.TAB -> {
+                                        // Machine & Workspace are LOCKED! Sweep full fan freely to pick Tab.
+                                        val tList = fullVisibleTabsRef
                                         val nearest = tList.minByOrNull { abs(it.angleDeg - relAngleDeg) }
-                                        if (nearest != null && abs(nearest.angleDeg - relAngleDeg) <= 34f) {
+                                        if (nearest != null) {
                                             val pane = nearest.item
                                             if (hoveredPaneId != pane.paneId) {
                                                 hoveredPaneId = pane.paneId
@@ -909,13 +1051,14 @@ fun RadialQuickSwitcherOverlay(
                                 }
                             }
 
-                            // Finger released! Decide action:
+                            // Finger released!
                             val elapsedMs = System.currentTimeMillis() - downTimeMs
                             val chosenTab = hoveredTabRef
                             val chosenEnv = selectedEnvRef
                             val wantUncachedSwitch = hoveredUncachedRef
 
                             slideActive = false
+                            slideStage = SlideStage.CENTER
                             fingerRootPos = null
                             hoveredPaneId = null
                             hoveredUncachedEnv = false
@@ -939,12 +1082,11 @@ fun RadialQuickSwitcherOverlay(
                                 }
 
                                 maxDistMoved < tapSlopPx && elapsedMs < 260L -> {
-                                    // Quick tap -> keep wheel open in sticky tap-mode (for Recent chips / position controls)
+                                    // Quick tap -> keep wheel open in sticky tap-mode
                                     expanded = true
                                 }
 
                                 else -> {
-                                    // Released in cancel zone -> dismiss cleanly
                                     expanded = false
                                 }
                             }
@@ -1049,6 +1191,7 @@ private fun RadialNodePill(
     isLiveCurrent: Boolean,
     maxWidthDp: Int,
     statusDotColor: Color? = null,
+    dimmed: Boolean = false,
     onClick: () -> Unit,
 ) {
     val density = LocalDensity.current
@@ -1064,11 +1207,13 @@ private fun RadialNodePill(
     val yPx = (centerY - hPx / 2f).roundToInt()
 
     val bgColor = when {
-        selected -> accentColor.copy(alpha = 0.34f)
+        dimmed -> accentColor.copy(alpha = 0.22f)
+        selected -> accentColor.copy(alpha = 0.36f)
         isLiveCurrent -> HerdrColors.SurfaceElevated
         else -> HerdrColors.Surface.copy(alpha = 0.94f)
     }
     val borderColor = when {
+        dimmed -> accentColor.copy(alpha = 0.72f)
         selected -> accentColor
         isLiveCurrent -> HerdrColors.Green.copy(alpha = 0.75f)
         else -> HerdrColors.Border
@@ -1077,10 +1222,11 @@ private fun RadialNodePill(
     Surface(
         color = bgColor,
         shape = RoundedCornerShape(18.dp),
-        border = BorderStroke(if (selected) 2.dp else 1.dp, borderColor),
-        shadowElevation = if (selected) 8.dp else 2.dp,
+        border = BorderStroke(if (selected && !dimmed) 2.dp else 1.2.dp, borderColor),
+        shadowElevation = if (selected && !dimmed) 8.dp else 2.dp,
         modifier = Modifier
             .offset { IntOffset(xPx, yPx) }
+            .alpha(if (dimmed) 0.78f else 1f)
             .widthIn(min = 52.dp, max = maxWidthDp.dp)
             .onSizeChanged { measuredSize = it }
             .clip(RoundedCornerShape(18.dp))
