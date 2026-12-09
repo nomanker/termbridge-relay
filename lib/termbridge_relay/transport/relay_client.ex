@@ -15,6 +15,7 @@ defmodule TermbridgeRelay.Transport.RelayClient do
   require Logger
 
   alias TermbridgeRelay.Protocol.{Auth, Frame}
+  alias TermbridgeRelay.Redaction
   alias TermbridgeRelay.Transport.EndpointResolver
 
   @room_path_regex ~r/\A\/r\/[a-f0-9]{64}\z/i
@@ -129,7 +130,10 @@ defmodule TermbridgeRelay.Transport.RelayClient do
       end
     else
       {:error, reason} ->
-        Logger.warning("[relay_client] connect failed (#{state.resolved_url}): #{inspect(reason)}")
+        Logger.warning(
+          "[relay_client] connect failed (#{Redaction.redact_url(state.resolved_url)}): #{inspect(reason)}"
+        )
+
         {:noreply, handle_disconnect(state, reason, true)}
     end
   end
@@ -167,6 +171,11 @@ defmodule TermbridgeRelay.Transport.RelayClient do
   end
 
   def handle_info(_other, state), do: {:noreply, state}
+
+  @impl true
+  def format_status(status) do
+    Map.update(status, :state, nil, &Redaction.redact_state/1)
+  end
 
   @impl true
   def terminate(_reason, state) do
@@ -299,39 +308,45 @@ defmodule TermbridgeRelay.Transport.RelayClient do
   end
 
   defp open_socket("ws", host, port, _tls_pin) do
-    case :gen_tcp.connect(String.to_charlist(host), port, [:binary, active: false, nodelay: true], @connect_timeout_ms) do
+    {connect_addr, family_opts, _is_ip?} = resolve_connect_target(host)
+    tcp_opts = [:binary | family_opts] ++ [active: false, nodelay: true]
+
+    case :gen_tcp.connect(connect_addr, port, tcp_opts, @connect_timeout_ms) do
       {:ok, socket} -> {:ok, :gen_tcp, socket}
       {:error, reason} -> {:error, reason}
     end
   end
 
   defp open_socket("wss", host, port, tls_pin) do
-    host_charlist = String.to_charlist(host)
+    {connect_addr, family_opts, is_ip?} = resolve_connect_target(host)
+    host_charlist = String.to_charlist(unbracket_host(host))
 
     ssl_opts =
       if is_binary(tls_pin) and tls_pin != "" do
-        [
-          :binary,
-          active: false,
-          nodelay: true,
-          verify: :verify_none,
-          versions: [:"tlsv1.3", :"tlsv1.2"]
-        ]
-      else
-        [
-          :binary,
-          active: false,
-          nodelay: true,
-          verify: :verify_peer,
-          cacerts: :public_key.cacerts_get(),
-          server_name_indication: host_charlist,
-          customize_hostname_check: [
-            match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
+        [:binary | family_opts] ++
+          [
+            active: false,
+            nodelay: true,
+            verify: :verify_none,
+            versions: [:"tlsv1.3", :"tlsv1.2"]
           ]
-        ]
+      else
+        sni = if is_ip?, do: :disable, else: host_charlist
+
+        [:binary | family_opts] ++
+          [
+            active: false,
+            nodelay: true,
+            verify: :verify_peer,
+            cacerts: :public_key.cacerts_get(),
+            server_name_indication: sni,
+            customize_hostname_check: [
+              match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
+            ]
+          ]
       end
 
-    case :ssl.connect(host_charlist, port, ssl_opts, @connect_timeout_ms) do
+    case :ssl.connect(connect_addr, port, ssl_opts, @connect_timeout_ms) do
       {:ok, socket} ->
         if is_binary(tls_pin) and tls_pin != "" do
           case verify_peer_pin(socket, tls_pin) do
@@ -352,6 +367,33 @@ defmodule TermbridgeRelay.Transport.RelayClient do
   end
 
   defp open_socket(scheme, _host, _port, _pin), do: {:error, {:unsupported_scheme, scheme}}
+
+  @doc false
+  def resolve_connect_target(host) when is_binary(host) do
+    clean = unbracket_host(host)
+    charlist = String.to_charlist(clean)
+
+    case :inet.parse_address(charlist) do
+      {:ok, {_, _, _, _} = ip4} -> {ip4, [:inet], true}
+      {:ok, {_, _, _, _, _, _, _, _} = ip6} -> {ip6, [:inet6], true}
+      {:error, :einval} -> {charlist, [], false}
+    end
+  end
+
+  @doc false
+  def format_host_header(host, port) when is_binary(host) and is_integer(port) do
+    clean = unbracket_host(host)
+
+    if String.contains?(clean, ":") do
+      "[#{clean}]:#{port}"
+    else
+      "#{clean}:#{port}"
+    end
+  end
+
+  defp unbracket_host(host) do
+    host |> String.trim() |> String.trim_leading("[") |> String.trim_trailing("]")
+  end
 
   defp verify_peer_pin(ssl_socket, expected_pin) do
     case :ssl.peercert(ssl_socket) do
@@ -376,7 +418,7 @@ defmodule TermbridgeRelay.Transport.RelayClient do
 
     headers =
       [
-        {"Host", "#{host}:#{port}"},
+        {"Host", format_host_header(host, port)},
         {"Upgrade", "websocket"},
         {"Connection", "Upgrade"},
         {"Sec-WebSocket-Key", key},

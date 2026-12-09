@@ -15,6 +15,7 @@ defmodule TermbridgeRelay.Herdr.CliDaemon do
   require Logger
 
   alias TermbridgeRelay.Protocol.{Auth, Frame}
+  alias TermbridgeRelay.Redaction
   alias TermbridgeRelay.Settings
   alias TermbridgeRelay.Transport.RelayClient
 
@@ -85,6 +86,11 @@ defmodule TermbridgeRelay.Herdr.CliDaemon do
   end
 
   @impl true
+  def format_status(status) do
+    Map.update(status, :state, nil, &Redaction.redact_state/1)
+  end
+
+  @impl true
   def terminate(_reason, state) do
     if state[:listen_sock], do: :gen_tcp.close(state.listen_sock)
     if state[:socket_path], do: File.rm(state.socket_path)
@@ -139,6 +145,12 @@ defmodule TermbridgeRelay.Herdr.CliDaemon do
   # --- Relay Events ---
 
   @impl true
+  def handle_info({:relay_resolved, _pid, _resolved_url}, state) do
+    # Keep state.conn.relay_url as the original template so future reconnects
+    # always re-query discovery rather than pinning a stale IP.
+    {:noreply, state}
+  end
+
   def handle_info({:relay_connected, pid}, %{observer_pid: pid} = state) do
     {:noreply, state}
   end
@@ -241,6 +253,8 @@ defmodule TermbridgeRelay.Herdr.CliDaemon do
         {:noreply, put_in(state.sessions[host_id], %{sess | pending: remaining})}
     end
   end
+
+  def handle_info(_other, state), do: {:noreply, state}
 
   # --- Stream Lifecycle Helpers ---
 

@@ -15,6 +15,7 @@ defmodule TermbridgeRelay.Herdr.LocalProxy do
 
   alias TermbridgeRelay.Herdr.UnixStream
   alias TermbridgeRelay.Protocol.{Auth, Frame}
+  alias TermbridgeRelay.Redaction
   alias TermbridgeRelay.Settings
   alias TermbridgeRelay.Transport.RelayClient
 
@@ -113,9 +114,14 @@ defmodule TermbridgeRelay.Herdr.LocalProxy do
   end
 
   @impl true
+  def format_status(status) do
+    Map.update(status, :state, nil, &Redaction.redact_state/1)
+  end
+
+  @impl true
   def handle_info({:relay_connected, pid}, %{relay_pid: pid} = state) do
     Logger.info(
-      "[herdr-proxy] connected to #{state.relay_url} (host=#{if state.target_host_id == "", do: "default", else: state.target_host_id}) -> local socket #{state.listen_path}"
+      "[herdr-proxy] connected to #{Redaction.redact_url(state.relay_url)} (host=#{if state.target_host_id == "", do: "default", else: state.target_host_id}) -> local socket #{state.listen_path}"
     )
 
     if state.notify, do: send(state.notify, {:herdr_proxy_ready, self(), state.listen_path})

@@ -225,8 +225,8 @@ enum SettingsStore {
         let normalized = trimmed.isEmpty ? "wss://{ip}:8001" : normalizeMiddle(trimmed)
         let hasIPPlaceholder = normalized.range(of: #"\{(ip|host)\}"#, options: [.regularExpression, .caseInsensitive]) != nil
         let parseCandidate = normalized
-            .replacingOccurrences(of: "{ip}", with: "placeholder.invalid", options: .caseInsensitive)
-            .replacingOccurrences(of: "{host}", with: "placeholder.invalid", options: .caseInsensitive)
+            .replacingOccurrences(of: "{ip}", with: "192.0.2.1", options: .caseInsensitive)
+            .replacingOccurrences(of: "{host}", with: "192.0.2.1", options: .caseInsensitive)
 
         guard var components = URLComponents(string: parseCandidate),
               components.host != nil else {
@@ -260,7 +260,7 @@ enum SettingsStore {
             ])
         }
         if hasIPPlaceholder {
-            urlString = urlString.replacingOccurrences(of: "placeholder.invalid", with: "{ip}")
+            urlString = urlString.replacingOccurrences(of: "192.0.2.1", with: "{ip}")
         }
         return (urlString, secret)
     }

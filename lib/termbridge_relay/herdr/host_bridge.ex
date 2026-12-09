@@ -20,6 +20,7 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
   alias TermbridgeRelay.Herdr.UploadStream
   alias TermbridgeRelay.Herdr.VncJpegStream
   alias TermbridgeRelay.Protocol.{Auth, Frame}
+  alias TermbridgeRelay.Redaction
   alias TermbridgeRelay.Settings
   alias TermbridgeRelay.Transport.RelayClient
 
@@ -103,9 +104,14 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
   end
 
   @impl true
+  def format_status(status) do
+    Map.update(status, :state, nil, &Redaction.redact_state/1)
+  end
+
+  @impl true
   def handle_info({:relay_connected, pid}, %{relay_pid: pid} = state) do
     Logger.info(
-      "[herdr-host] online as #{state.host_id} (#{state.host_name}) -> #{state.relay_url} (socket=#{state.herdr_socket})"
+      "[herdr-host] online as #{state.host_id} (#{state.host_name}) -> #{Redaction.redact_url(state.relay_url)} (socket=#{state.herdr_socket})"
     )
 
     if state.notify, do: send(state.notify, {:herdr_host_ready, self(), state.host_id})

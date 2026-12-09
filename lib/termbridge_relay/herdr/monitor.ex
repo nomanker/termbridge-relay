@@ -11,6 +11,7 @@ defmodule TermbridgeRelay.Herdr.Monitor do
   use GenServer
 
   alias TermbridgeRelay.Protocol.{Auth, Frame}
+  alias TermbridgeRelay.Redaction
   alias TermbridgeRelay.Settings
   alias TermbridgeRelay.Transport.RelayClient
 
@@ -132,6 +133,11 @@ defmodule TermbridgeRelay.Herdr.Monitor do
   end
 
   def handle_info(_other, state), do: {:noreply, state}
+
+  @impl true
+  def format_status(status) do
+    Map.update(status, :state, nil, &Redaction.redact_state/1)
+  end
 
   @impl true
   def terminate(_reason, state) do

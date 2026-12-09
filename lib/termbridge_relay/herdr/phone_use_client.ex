@@ -162,6 +162,7 @@ defmodule TermbridgeRelay.Herdr.PhoneUseClient do
     remaining = max(0, deadline - System.monotonic_time(:millisecond))
 
     receive do
+      {:relay_resolved, ^pid, _url} -> await_connected(pid, deadline)
       {:relay_connected, ^pid} -> :ok
       {:relay_disconnected, ^pid, reason} -> {:error, "relay disconnected: #{inspect(reason)}"}
     after
