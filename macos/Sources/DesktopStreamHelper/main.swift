@@ -1108,6 +1108,15 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
 
 // --- Entry Point & Stdin Command Loop ---
 
+// Run strictly as a headless background helper so macOS Dock NEVER spawns
+// or bounces a second Tether icon when DesktopStreamHelper accesses AppKit
+// (NSPasteboard, NSImage, ScreenCaptureKit, TIS input sources).
+private let helperApp: NSApplication = {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+    return app
+}()
+
 private let controller = DesktopStreamController()
 
 // Start default "smooth" capture immediately (1280px, 30 FPS, ~1000 kbps => ~6-15 KB/frame)
@@ -1160,4 +1169,4 @@ DispatchQueue.global(qos: .userInitiated).async {
     }
 }
 
-dispatchMain()
+helperApp.run()
