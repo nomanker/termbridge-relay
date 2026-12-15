@@ -237,7 +237,7 @@ class H264DesktopActivity : Activity(), TextureView.SurfaceTextureListener {
                         if (accessibilityGranted) {
                             "H.264 实时 · ${H264_PRESETS[presetIndex].label}"
                         } else {
-                            "观看模式（请在 Mac 辅助功能勾选 TermBridge Herdr）"
+                            "观看模式（请在 Mac 辅助功能勾选 Tether）"
                         },
                     )
                 }

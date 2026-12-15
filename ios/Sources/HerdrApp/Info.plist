@@ -5,7 +5,7 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>zh_CN</string>
     <key>CFBundleDisplayName</key>
-    <string>TermBridge Herdr</string>
+    <string>Tether</string>
     <key>CFBundleExecutable</key>
     <string>$(EXECUTABLE_NAME)</string>
     <key>CFBundleIdentifier</key>
@@ -23,13 +23,13 @@
     <key>LSRequiresIPhoneOS</key>
     <true/>
     <key>NSCameraUsageDescription</key>
-    <string>TermBridge Herdr 需要使用相机扫描 Mac 端的配对二维码。</string>
+    <string>Tether 需要使用相机扫描 Mac 端的配对二维码。</string>
     <key>NSPhotoLibraryUsageDescription</key>
-    <string>TermBridge Herdr 需要访问相册以选择图片发送给远端 Agent。</string>
+    <string>Tether 需要访问相册以选择图片发送给远端 Agent。</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>TermBridge Herdr 需要访问网络以连接中继服务器或局域网主机。</string>
+    <string>Tether 需要访问网络以连接中继服务器或局域网主机。</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>TermBridge Herdr 在您授权电脑开发预览页面的语音输入时需要使用麦克风。</string>
+    <string>Tether 在您授权电脑开发预览页面的语音输入时需要使用麦克风。</string>
     <!-- Note: Do NOT add NSAllowsLocalNetworking alongside NSAllowsArbitraryLoads;
          Apple ATS ignores NSAllowsArbitraryLoads whenever NSAllowsLocalNetworking is present,
          which breaks self-signed wss://<ip> relays even with SHA-256 tlsPin verification. -->

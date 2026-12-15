@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import ApplicationServices
 import Carbon
 import CoreMedia
 import Foundation
@@ -102,6 +103,101 @@ final class MacLocalIMEGuard {
     }
 }
 
+/// Intercepts macOS system Dock swipe HID events (`kIOHIDEventTypeDockSwipe` = 23)
+/// ONLY while a Tether Remote Desktop canvas is active, controlling, and under the
+/// mouse cursor, so 3-finger / 4-finger Spaces, Mission Control, App Exposé,
+/// Show Desktop, and Launchpad gestures control the REMOTE Mac instead of the local Mac.
+/// Requires Accessibility permission on the local Mac; degrades gracefully when absent.
+@MainActor
+final class MacDockGestureTap {
+    static let shared = MacDockGestureTap()
+
+    private weak var activeView: MacH264DisplayView?
+    private var eventTap: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
+
+    private init() {}
+
+    func setActiveView(_ view: MacH264DisplayView?) {
+        activeView = view
+        if view != nil {
+            ensureTapInstalled()
+        } else {
+            tearDownTap()
+        }
+    }
+
+    private func ensureTapInstalled() {
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: true)
+            return
+        }
+        guard AXIsProcessTrusted() else { return }
+
+        // Event type 29 = NSEvent.EventType.gesture (carries DockSwipe hidType 23)
+        let mask: CGEventMask = (1 << 29)
+        let userInfo = Unmanaged.passUnretained(self).toOpaque()
+        guard let tap = CGEvent.tapCreate(
+            tap: .cghidEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: { _, type, event, refcon in
+                guard let refcon else { return Unmanaged.passUnretained(event) }
+                let interceptor = Unmanaged<MacDockGestureTap>.fromOpaque(refcon).takeUnretainedValue()
+                return interceptor.handleTapEvent(type: type, event: event)
+            },
+            userInfo: userInfo
+        ) else {
+            return
+        }
+
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        eventTap = tap
+        runLoopSource = source
+    }
+
+    private func tearDownTap() {
+        if let source = runLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            runLoopSource = nil
+        }
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+            eventTap = nil
+        }
+    }
+
+    private func handleTapEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = eventTap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        // Only consume system Dock swipes (hidType == 23: Spaces / Mission Control / Exposé / Show Desktop / Launchpad)
+        guard type.rawValue == 29 else {
+            return Unmanaged.passUnretained(event)
+        }
+        let hidType = event.getIntegerValueField(CGEventField(rawValue: 110)!)
+        guard hidType == 23 else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        guard let view = activeView, view.shouldInterceptSystemDockGestures() else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        // Consume the local Dock swipe so local macOS doesn't switch Spaces/Mission Control;
+        // MacH264DisplayView's NSTouch multi-touch handler dispatches the matching remote gesture.
+        return nil
+    }
+}
+
 /// Native macOS hardware H.264 display surface (`AVSampleBufferDisplayLayer`)
 /// with full Mac mouse hover, left/right click & drag, smooth trackpad scrolling,
 /// remote hardware keyboard / Shift-IME passthrough, and optional local IME direct typing.
@@ -115,9 +211,22 @@ final class MacH264DisplayView: NSView, NSTextInputClient {
     var onKeyEvent: ((UInt16, Bool, UInt32, Bool) -> Void)?
     var onReleaseAll: (() -> Void)?
     var onMarkedTextChanged: ((String?) -> Void)?
+    var onZoomChanged: ((CGFloat) -> Void)?
 
-    var videoWidth: CGFloat = 1280
-    var videoHeight: CGFloat = 800
+    var videoWidth: CGFloat = 1280 {
+        didSet {
+            if abs(oldValue - videoWidth) > 0.5 {
+                updateDisplayLayerFrame()
+            }
+        }
+    }
+    var videoHeight: CGFloat = 800 {
+        didSet {
+            if abs(oldValue - videoHeight) > 0.5 {
+                updateDisplayLayerFrame()
+            }
+        }
+    }
     var controlEnabled: Bool = true {
         didSet {
             if !controlEnabled {
@@ -150,6 +259,16 @@ final class MacH264DisplayView: NSView, NSTextInputClient {
     private var windowObservers: [NSObjectProtocol] = []
     private var lastClickWindowPoint: NSPoint?
 
+    // Zoom / Pan state (pinch-to-zoom, smart magnify, Option+scroll pan)
+    private(set) var zoomScale: CGFloat = 1.0
+    private var panOffset: CGPoint = .zero
+
+    // Indirect trackpad multi-touch (3-finger / 4-finger swipe & pinch)
+    private var multiTouchStartCentroid: CGPoint?
+    private var multiTouchStartRadius: CGFloat?
+    private var multiTouchTriggered = false
+    private var remoteMagnifyAccum: CGFloat = 0
+
     // Remote keyboard state
     private var pressedNonCmdKeys = Set<UInt16>()
 
@@ -163,9 +282,12 @@ final class MacH264DisplayView: NSView, NSTextInputClient {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
+        layer?.masksToBounds = true
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = NSColor.black.cgColor
         layer?.addSublayer(displayLayer)
+        allowedTouchTypes = [.indirect]
+        wantsRestingTouches = false
     }
 
     required init?(coder: NSCoder) {
@@ -236,18 +358,33 @@ final class MacH264DisplayView: NSView, NSTextInputClient {
     }
 
     func updateLocalIMELock() {
-        let shouldLock = controlEnabled
-            && inputMode == .remote
+        let isFocusedAndControlling = controlEnabled
             && (window?.isKeyWindow == true)
-            && (window?.firstResponder === self)
             && NSApp.isActive
+        let shouldLockIME = isFocusedAndControlling
+            && inputMode == .remote
+            && (window?.firstResponder === self)
         Task { @MainActor in
-            if shouldLock {
+            if shouldLockIME {
                 MacLocalIMEGuard.shared.lockToASCII()
             } else {
                 MacLocalIMEGuard.shared.restoreIfNeeded()
             }
+            MacDockGestureTap.shared.setActiveView(isFocusedAndControlling ? self : nil)
         }
+    }
+
+    func shouldInterceptSystemDockGestures() -> Bool {
+        guard controlEnabled,
+              NSApp.isActive,
+              let win = window,
+              win.isKeyWindow else {
+            return false
+        }
+        let mouseScreen = NSEvent.mouseLocation
+        let rectInWindow = convert(bounds, to: nil)
+        let rectOnScreen = win.convertToScreen(rectInWindow)
+        return rectOnScreen.contains(mouseScreen)
     }
 
     func releaseRemoteKeys() {
@@ -267,9 +404,79 @@ final class MacH264DisplayView: NSView, NSTextInputClient {
 
     override func layout() {
         super.layout()
+        updateDisplayLayerFrame()
+    }
+
+    func resetZoom() {
+        zoomScale = 1.0
+        panOffset = .zero
+        updateDisplayLayerFrame()
+        onZoomChanged?(zoomScale)
+    }
+
+    func adjustZoom(by factor: CGFloat, anchorInView: NSPoint? = nil) {
+        let oldScale = zoomScale
+        let nextScale = max(1.0, min(4.0, oldScale * factor))
+        applyZoom(nextScale, anchorInView: anchorInView)
+    }
+
+    private func applyZoom(_ nextScale: CGFloat, anchorInView: NSPoint?) {
+        let clamped = max(1.0, min(4.0, nextScale))
+        if clamped <= 1.001 {
+            zoomScale = 1.0
+            panOffset = .zero
+        } else {
+            let oldFrame = displayLayer.frame
+            let ratio = clamped / max(0.01, zoomScale)
+            if let anchor = anchorInView, oldFrame.width > 1, oldFrame.height > 1 {
+                panOffset.x += (anchor.x - oldFrame.midX) * (1.0 - ratio)
+                panOffset.y += (anchor.y - oldFrame.midY) * (1.0 - ratio)
+            } else {
+                panOffset.x *= ratio
+                panOffset.y *= ratio
+            }
+            zoomScale = clamped
+        }
+        updateDisplayLayerFrame()
+        onZoomChanged?(zoomScale)
+    }
+
+    private func baseFitSize() -> CGSize {
+        let vw = bounds.width
+        let vh = bounds.height
+        guard vw > 1, vh > 1 else { return bounds.size }
+        let vidAspect = max(1, videoWidth) / max(1, videoHeight)
+        let viewAspect = vw / vh
+        if vidAspect > viewAspect {
+            return CGSize(width: vw, height: vw / vidAspect)
+        } else {
+            return CGSize(width: vh * vidAspect, height: vh)
+        }
+    }
+
+    private func updateDisplayLayerFrame() {
+        let vw = bounds.width
+        let vh = bounds.height
+        guard vw > 1, vh > 1 else { return }
+
+        let base = baseFitSize()
+        let scaledW = base.width * zoomScale
+        let scaledH = base.height * zoomScale
+
+        let maxPanX = max(0, (scaledW - vw) / 2)
+        let maxPanY = max(0, (scaledH - vh) / 2)
+        panOffset.x = min(maxPanX, max(-maxPanX, panOffset.x))
+        panOffset.y = min(maxPanY, max(-maxPanY, panOffset.y))
+
+        let frame = CGRect(
+            x: (vw - scaledW) / 2 + panOffset.x,
+            y: (vh - scaledH) / 2 + panOffset.y,
+            width: scaledW,
+            height: scaledH
+        )
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        displayLayer.frame = bounds
+        displayLayer.frame = frame
         CATransaction.commit()
     }
 
@@ -312,31 +519,11 @@ final class MacH264DisplayView: NSView, NSTextInputClient {
 
     private func normalizedPoint(for event: NSEvent) -> (Double, Double)? {
         let pt = convert(event.locationInWindow, from: nil)
-        let vw = bounds.width
-        let vh = bounds.height
-        guard vw > 1, vh > 1 else { return nil }
-
-        // AppKit origin is bottom-left; Mac CGEvent origin is top-left -> flip Y
-        let topLeftX = pt.x
-        let topLeftY = vh - pt.y
-
-        let vidW = max(1, videoWidth)
-        let vidH = max(1, videoHeight)
-        let vidAspect = vidW / vidH
-        let viewAspect = vw / vh
-
-        let contentRect: CGRect
-        if vidAspect > viewAspect {
-            let h = vw / vidAspect
-            contentRect = CGRect(x: 0, y: (vh - h) / 2, width: vw, height: h)
-        } else {
-            let w = vh * vidAspect
-            contentRect = CGRect(x: (vw - w) / 2, y: 0, width: w, height: vh)
-        }
-
-        guard contentRect.width > 1, contentRect.height > 1 else { return nil }
-        let nx = Double((topLeftX - contentRect.minX) / contentRect.width)
-        let ny = Double((topLeftY - contentRect.minY) / contentRect.height)
+        let f = displayLayer.frame
+        guard f.width > 1, f.height > 1 else { return nil }
+        // AppKit origin is bottom-left (f.maxY is top of video); Mac CGEvent origin is top-left
+        let nx = Double((pt.x - f.minX) / f.width)
+        let ny = Double((f.maxY - pt.y) / f.height)
         return (min(1.0, max(0.0, nx)), min(1.0, max(0.0, ny)))
     }
 
@@ -403,12 +590,155 @@ final class MacH264DisplayView: NSView, NSTextInputClient {
     }
 
     override func scrollWheel(with event: NSEvent) {
+        // When zoomed in, Option + two-finger scroll pans the local zoomed viewport
+        if zoomScale > 1.01 && event.modifierFlags.contains(.option) {
+            let gain: CGFloat = event.hasPreciseScrollingDeltas ? 1.5 : 16.0
+            panOffset.x += event.scrollingDeltaX * gain
+            panOffset.y -= event.scrollingDeltaY * gain
+            updateDisplayLayerFrame()
+            return
+        }
         guard controlEnabled, let (nx, ny) = normalizedPoint(for: event) else { return }
         let scale: CGFloat = event.hasPreciseScrollingDeltas ? 1.5 : 16.0
         let dx = Int((event.scrollingDeltaX * scale).rounded())
         let dy = Int((event.scrollingDeltaY * scale).rounded())
         if dx != 0 || dy != 0 {
             onMouseEvent?(.scroll, nx, ny, 0, dx, dy)
+        }
+    }
+
+    // MARK: - Trackpad Pinch Zoom & 3/4-Finger Native macOS Gestures
+
+    override func magnify(with event: NSEvent) {
+        // Holding Command + 2-finger pinch zooms inside the remote Mac app (Cmd+ / Cmd-)
+        if controlEnabled && event.modifierFlags.contains(.command) {
+            if event.phase == .began { remoteMagnifyAccum = 0 }
+            remoteMagnifyAccum += event.magnification
+            if remoteMagnifyAccum >= 0.14 {
+                remoteMagnifyAccum = 0
+                onKeyCode?("zoom_in")
+            } else if remoteMagnifyAccum <= -0.14 {
+                remoteMagnifyAccum = 0
+                onKeyCode?("zoom_out")
+            }
+            if event.phase == .ended || event.phase == .cancelled {
+                remoteMagnifyAccum = 0
+            }
+            return
+        }
+
+        let pt = convert(event.locationInWindow, from: nil)
+        let factor = max(0.5, min(2.0, 1.0 + event.magnification))
+        let next = zoomScale * factor
+        if event.phase == .ended && next < 1.05 {
+            resetZoom()
+        } else {
+            applyZoom(next, anchorInView: pt)
+        }
+    }
+
+    override func smartMagnify(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if zoomScale > 1.05 {
+            resetZoom()
+        } else {
+            applyZoom(2.0, anchorInView: pt)
+        }
+    }
+
+    override func touchesBegan(with event: NSEvent) {
+        updateMultiTouchState(with: event, isStart: true)
+    }
+
+    override func touchesMoved(with event: NSEvent) {
+        updateMultiTouchState(with: event, isStart: false)
+    }
+
+    override func touchesEnded(with event: NSEvent) {
+        let remaining = event.touches(matching: .touching, in: self)
+        if remaining.count < 3 {
+            multiTouchStartCentroid = nil
+            multiTouchStartRadius = nil
+            multiTouchTriggered = false
+        }
+    }
+
+    override func touchesCancelled(with event: NSEvent) {
+        multiTouchStartCentroid = nil
+        multiTouchStartRadius = nil
+        multiTouchTriggered = false
+    }
+
+    private func updateMultiTouchState(with event: NSEvent, isStart: Bool) {
+        let touches = Array(event.touches(matching: .touching, in: self))
+        guard touches.count >= 3 else {
+            multiTouchStartCentroid = nil
+            multiTouchStartRadius = nil
+            multiTouchTriggered = false
+            return
+        }
+
+        var sumX: CGFloat = 0
+        var sumY: CGFloat = 0
+        for t in touches {
+            sumX += t.normalizedPosition.x
+            sumY += t.normalizedPosition.y
+        }
+        let n = CGFloat(touches.count)
+        let centroid = CGPoint(x: sumX / n, y: sumY / n)
+
+        var radiusSum: CGFloat = 0
+        for t in touches {
+            let dx = t.normalizedPosition.x - centroid.x
+            let dy = t.normalizedPosition.y - centroid.y
+            radiusSum += hypot(dx, dy)
+        }
+        let avgRadius = radiusSum / n
+
+        if isStart || multiTouchStartCentroid == nil {
+            multiTouchStartCentroid = centroid
+            multiTouchStartRadius = max(0.02, avgRadius)
+            multiTouchTriggered = false
+            return
+        }
+
+        guard let startC = multiTouchStartCentroid,
+              let startR = multiTouchStartRadius else { return }
+
+        let dx = centroid.x - startC.x
+        let dy = centroid.y - startC.y
+        let radiusRatio = avgRadius / startR
+
+        // 4+ finger pinch / spread -> native macOS Launchpad / Show Desktop on remote Mac
+        if touches.count >= 4 && controlEnabled && !multiTouchTriggered && hypot(dx, dy) < 0.10 {
+            if radiusRatio >= 1.24 {
+                multiTouchTriggered = true
+                onKeyCode?("show_desktop")
+                return
+            } else if radiusRatio <= 0.78 {
+                multiTouchTriggered = true
+                onKeyCode?("launchpad")
+                return
+            }
+        }
+
+        // 3-finger pinch/spread zooms local view smoothly when centroid is steady
+        if touches.count == 3 && !multiTouchTriggered && hypot(dx, dy) < 0.08 && abs(radiusRatio - 1.0) > 0.14 {
+            let anchor = convert(event.locationInWindow, from: nil)
+            applyZoom(zoomScale * radiusRatio, anchorInView: anchor)
+            multiTouchStartRadius = max(0.02, avgRadius)
+            return
+        }
+
+        guard controlEnabled, !multiTouchTriggered else { return }
+
+        // 3-finger / 4-finger directional swipe -> remote macOS Spaces / Mission Control / App Expose
+        if abs(dx) > 0.13 && abs(dx) > abs(dy) * 1.35 {
+            multiTouchTriggered = true
+            onKeyCode?(dx > 0 ? "space_left" : "space_right")
+        } else if abs(dy) > 0.13 && abs(dy) > abs(dx) * 1.35 {
+            multiTouchTriggered = true
+            onKeyCode?(dy > 0 ? "mission_control" : "app_expose")
         }
     }
 

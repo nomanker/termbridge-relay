@@ -604,6 +604,22 @@ private final class InputInjector {
         case "space_left": postKey(code: 123, flags: .maskControl)
         case "space_right": postKey(code: 124, flags: .maskControl)
         case "mission_control": postKey(code: 126, flags: .maskControl)
+        case "app_expose": postKey(code: 125, flags: .maskControl)
+        case "show_desktop": postKey(code: 103)
+        case "launchpad":
+            DispatchQueue.main.async {
+                let candidates = [
+                    "/System/Applications/Launchpad.app",
+                    "/System/Applications/Apps.app",
+                ]
+                for path in candidates where FileManager.default.fileExists(atPath: path) {
+                    NSWorkspace.shared.open(URL(fileURLWithPath: path))
+                    break
+                }
+            }
+        case "zoom_in": postKey(code: 24, flags: .maskCommand)
+        case "zoom_out": postKey(code: 27, flags: .maskCommand)
+        case "zoom_reset": postKey(code: 29, flags: .maskCommand)
         default: break
         }
     }
@@ -679,7 +695,7 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
                 "t": "permission_required",
                 "screen": false,
                 "accessibility": axOk,
-                "message": "请在 Mac「系统设置 → 隐私与安全性 → 屏幕录制」中勾选 TermBridge Herdr（授权后重进远程桌面即可）",
+                "message": "请在 Mac「系统设置 → 隐私与安全性 → 屏幕录制」中勾选 Tether（授权后重进远程桌面即可）",
             ])
             return
         }

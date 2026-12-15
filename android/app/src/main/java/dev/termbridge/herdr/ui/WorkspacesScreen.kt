@@ -381,14 +381,14 @@ fun WorkspacesScreen(
                 state.discovery.hosts.isEmpty() && state.discovery.connectionState == ConnectionState.CONNECTED -> {
                     EmptyStateMessage(
                         title = "暂无在线电脑",
-                        subtitle = "请确保 Mac 上的 TermBridge Herdr.app 已开启“共享本机 Herdr”并连接到同一中继。",
+                        subtitle = "请确保 Mac 上的 Tether 已开启“共享本机 Herdr”并连接到同一中继。",
                     )
                 }
 
                 state.herdrHosts.isEmpty() && state.discovery.hosts.isNotEmpty() -> {
                     EmptyStateMessage(
                         title = "未发现 Herdr 隧道主机",
-                        subtitle = "当前在线的主机不是 TermBridge Herdr 隧道端（hostId 需以 herdr- 开头）。",
+                        subtitle = "当前在线的主机不是 Tether 隧道端（hostId 需以 herdr- 开头）。",
                     )
                 }
 

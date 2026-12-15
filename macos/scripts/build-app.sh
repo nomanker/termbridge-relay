@@ -62,7 +62,12 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
   <key>CFBundleDevelopmentRegion</key>
-  <string>zh_CN</string>
+  <string>zh-Hans</string>
+  <key>CFBundleLocalizations</key>
+  <array>
+    <string>zh-Hans</string>
+    <string>en</string>
+  </array>
   <key>CFBundleExecutable</key>
   <string>TermBridgeHerdrApp</string>
   <key>CFBundleIdentifier</key>
@@ -70,9 +75,11 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>TermBridge Herdr</string>
+  <string>Tether</string>
   <key>CFBundleDisplayName</key>
-  <string>TermBridge Herdr</string>
+  <string>Tether</string>
+  <key>LSHasLocalizedDisplayName</key>
+  <true/>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundlePackageType</key>
@@ -94,10 +101,18 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
     <true/>
   </dict>
   <key>NSAppleEventsUsageDescription</key>
-  <string>TermBridge Herdr 需要自动化权限以在您选择的终端中打开远程 Herdr 会话。</string>
+  <string>Tether 需要自动化权限以在您选择的终端中打开远程 Herdr 会话。</string>
 </dict>
 </plist>
 PLIST
+
+mkdir -p "$APP_BUNDLE/Contents/Resources/en.lproj" "$APP_BUNDLE/Contents/Resources/zh-Hans.lproj" "$APP_BUNDLE/Contents/Resources/Base.lproj"
+for LPROJ in en.lproj zh-Hans.lproj Base.lproj; do
+cat > "$APP_BUNDLE/Contents/Resources/$LPROJ/InfoPlist.strings" <<'STRINGS'
+"CFBundleDisplayName" = "Tether";
+"CFBundleName" = "Tether";
+STRINGS
+done
 
 SIGN_IDENTITY="${MACOS_SIGN_IDENTITY:-}"
 if [ -z "$SIGN_IDENTITY" ]; then

@@ -210,7 +210,14 @@ enum AppUpdater {
             ])
         }
 
-        let newAppURL = extractDir.appendingPathComponent("TermBridge Herdr.app")
+        let extractedApps = (try? FileManager.default.contentsOfDirectory(
+            at: extractDir,
+            includingPropertiesForKeys: nil
+        ))?.filter { $0.pathExtension == "app" } ?? []
+        let newAppURL = extractedApps.first(where: { $0.lastPathComponent == "Tether.app" })
+            ?? extractedApps.first(where: { $0.lastPathComponent == "TermBridge Herdr.app" })
+            ?? extractedApps.first
+            ?? extractDir.appendingPathComponent("TermBridge Herdr.app")
         let newExecURL = newAppURL.appendingPathComponent("Contents/MacOS/TermBridgeHerdrApp")
         guard FileManager.default.isExecutableFile(atPath: newExecURL.path) else {
             throw NSError(domain: "AppUpdater", code: 5, userInfo: [

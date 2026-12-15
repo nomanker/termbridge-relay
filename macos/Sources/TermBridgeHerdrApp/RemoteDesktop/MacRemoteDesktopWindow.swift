@@ -99,6 +99,7 @@ private final class MacRemoteDesktopWindowController: NSWindowController, NSWind
     func shutdown() {
         vm.stop()
         MacLocalIMEGuard.shared.restoreIfNeeded()
+        MacDockGestureTap.shared.setActiveView(nil)
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -108,6 +109,7 @@ private final class MacRemoteDesktopWindowController: NSWindowController, NSWind
     func windowWillClose(_ notification: Notification) {
         vm.stop()
         MacLocalIMEGuard.shared.restoreIfNeeded()
+        MacDockGestureTap.shared.setActiveView(nil)
         onClosed(hostID)
     }
 }
@@ -123,6 +125,7 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
     @Published var inputMode: MacDesktopInputMode = .remote
     @Published var remoteSupportsKeyEvents: Bool = false
     @Published var composingText: String? = nil
+    @Published var zoomPercent: Int = 100
     @Published var statusColor: Color = .orange
     @Published var statusText: String = "H.264 连接中..."
     @Published var overlayMessage: String? = "正在建立 H.264 硬件实时流..."
@@ -230,6 +233,19 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
         client?.sendSwitchIME()
     }
 
+    func resetZoom() {
+        displayView?.resetZoom()
+        zoomPercent = 100
+    }
+
+    func zoomIn() {
+        displayView?.adjustZoom(by: 1.25)
+    }
+
+    func zoomOut() {
+        displayView?.adjustZoom(by: 0.8)
+    }
+
     func pasteLocalClipboardText() {
         guard controlEnabled else { return }
         if let str = NSPasteboard.general.string(forType: .string), !str.isEmpty {
@@ -248,7 +264,7 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
         statusColor = accessibilityGranted ? .green : .orange
         statusText = accessibilityGranted
             ? "H.264 实时 · \(MAC_DESKTOP_PRESETS[presetIndex].label)"
-            : "观看模式（请在远端 Mac 辅助功能勾选 TermBridge Herdr）"
+            : "观看模式（请在远端 Mac 辅助功能勾选 Tether）"
     }
 
     private func connectClient() {
@@ -455,6 +471,15 @@ private struct MacRemoteDesktopView: View {
             .controlSize(.small)
             .frame(width: 196)
 
+            if vm.zoomPercent > 100 {
+                Button("\(vm.zoomPercent)%") {
+                    vm.resetZoom()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("当前缩放比例（点击还原 100%；按住 Option + 双指滑动可平移画面）")
+            }
+
             Button(vm.controlEnabled ? "控制中" : "仅观看") {
                 vm.toggleControl()
             }
@@ -483,6 +508,13 @@ private struct MacRemoteDesktopView: View {
                 Button("← 切换桌面") { vm.sendKey("space_left") }
                 Button("切换桌面 →") { vm.sendKey("space_right") }
                 Button("调度中心") { vm.sendKey("mission_control") }
+                Button("应用窗口 (Exposé)") { vm.sendKey("app_expose") }
+                Button("显示桌面") { vm.sendKey("show_desktop") }
+                Button("启动台 (Launchpad)") { vm.sendKey("launchpad") }
+                Divider()
+                Button("放大画面 (+)") { vm.zoomIn() }
+                Button("缩小画面 (-)") { vm.zoomOut() }
+                Button("还原 100%") { vm.resetZoom() }
                 Divider()
                 Button("粘贴本机剪贴板文字") { vm.pasteLocalClipboardText() }
             }
@@ -548,6 +580,9 @@ private struct MacH264CanvasRepresentable: NSViewRepresentable {
         }
         view.onMarkedTextChanged = { [weak vm] text in
             Task { @MainActor in vm?.composingText = text }
+        }
+        view.onZoomChanged = { [weak vm] scale in
+            Task { @MainActor in vm?.zoomPercent = Int((scale * 100).rounded()) }
         }
         vm.displayView = view
         return view

@@ -303,7 +303,7 @@ struct WorkspacesView: View {
         if controller.discovery.connectionState == .error {
             emptyState(title: "无法连接 Relay", subtitle: controller.discovery.error ?? "请检查网络或配对设置")
         } else if controller.discovery.hosts.isEmpty && controller.discovery.connectionState == .connected {
-            emptyState(title: "暂无在线电脑", subtitle: "请确认 Mac 版 TermBridge Herdr.app 已开启「共享本机 Herdr」并连接到同一房间。")
+            emptyState(title: "暂无在线电脑", subtitle: "请确认 Mac 版 Tether 已开启「共享本机 Herdr」并连接到同一房间。")
         } else if controller.herdrHosts.isEmpty && !controller.discovery.hosts.isEmpty {
             emptyState(title: "未发现 Herdr 隧道主机", subtitle: "当前在线的主机不是 TermBridge Herdr 隧道端。")
         } else if controller.snapshotLoading && controller.snapshot == nil {

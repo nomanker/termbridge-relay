@@ -41,7 +41,7 @@ struct PairingView: View {
                 .padding(16)
             }
             .background(HerdrColors.background.ignoresSafeArea())
-            .navigationTitle("TermBridge Herdr")
+            .navigationTitle("Tether")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if controller.config.isValid {
@@ -136,7 +136,7 @@ struct PairingView: View {
             Text("快速配对（新增/合并配置，不覆盖已有环境）")
                 .font(.subheadline.weight(.semibold))
                 .foregroundColor(HerdrColors.textPrimary)
-            Text("打开 Mac 版 TermBridge Herdr → 点击「二维码」或「复制链接」，支持自动导入固定中继或动态 IP 解析配置。")
+            Text("打开 Mac 版 Tether → 点击「二维码」或「复制链接」，支持自动导入固定中继或动态 IP 解析配置。")
                 .font(.caption)
                 .foregroundColor(HerdrColors.textSecondary)
 

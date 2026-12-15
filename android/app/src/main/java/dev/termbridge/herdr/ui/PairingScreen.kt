@@ -145,7 +145,7 @@ fun PairingScreen(
             }
             Column {
                 Text(
-                    text = "TermBridge Herdr",
+                    text = "Tether",
                     color = HerdrColors.TextPrimary,
                     fontSize = 22.sp,
                     fontWeight = FontWeight.Bold,
@@ -231,7 +231,7 @@ fun PairingScreen(
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    text = "在 Mac 版 TermBridge Herdr.app 中点击“复制链接”或“二维码”，支持同时导入固定中继或动态 IP 解析配置。",
+                    text = "在 Mac 版 Tether 中点击“复制链接”或“二维码”，支持同时导入固定中继或动态 IP 解析配置。",
                     color = HerdrColors.TextSecondary,
                     fontSize = 12.sp,
                     lineHeight = 17.sp,

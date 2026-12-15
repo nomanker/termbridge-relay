@@ -377,7 +377,7 @@ class MainActivity : ComponentActivity() {
     private fun launchQrScanner() {
         val options = ScanOptions().apply {
             setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-            setPrompt("扫描 Mac 版 TermBridge Herdr 的配对二维码")
+            setPrompt("扫描 Mac 版 Tether 的配对二维码")
             setBeepEnabled(false)
             setOrientationLocked(true)
         }

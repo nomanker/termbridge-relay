@@ -60,7 +60,7 @@ struct PairingQRCodePanel: View {
                     .foregroundColor(.red)
             }
 
-            Text("用手机版 TermBridge Herdr →「扫码配对」直接扫描即可连接当前房间")
+            Text("用手机版 Tether →「扫码配对」直接扫描即可连接当前房间")
                 .font(.caption2)
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)

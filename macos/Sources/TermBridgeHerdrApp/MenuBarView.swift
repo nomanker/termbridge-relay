@@ -111,7 +111,7 @@ struct MenuBarView: View {
                 .frame(width: 9, height: 9)
 
             VStack(alignment: .leading, spacing: 1) {
-                Text("TermBridge Herdr")
+                Text("Tether")
                     .font(.headline)
                 Text(statusSubtitle)
                     .font(.caption)

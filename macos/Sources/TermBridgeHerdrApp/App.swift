@@ -31,7 +31,7 @@ struct TermBridgeHerdrApp: App {
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
-        Window("TermBridge Herdr", id: "main") {
+        Window("Tether", id: "main") {
             MenuBarView(runtime: runtime)
                 .frame(minWidth: 360, idealWidth: 380, maxWidth: 440)
                 .onAppear {

@@ -460,7 +460,7 @@ final class H264DesktopViewModel: ObservableObject {
         statusColor = accessibilityGranted ? HerdrColors.green : HerdrColors.amber
         statusSubtitle = accessibilityGranted
             ? "H.264 实时 · \(H264_PRESETS[presetIndex].label)"
-            : "观看模式（请在 Mac 辅助功能勾选 TermBridge Herdr）"
+            : "观看模式（请在 Mac 辅助功能勾选 Tether）"
     }
 }
 
