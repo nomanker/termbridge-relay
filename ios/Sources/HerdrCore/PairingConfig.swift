@@ -201,6 +201,12 @@ public enum PairingError: Error, LocalizedError {
 public enum PairingStore {
     private static let legacyV1Key = "termbridge_herdr_ios_pairing_v1"
     private static let storeV2Key = "termbridge_herdr_ios_profiles_v2"
+    private static let preferChatKey = "termbridge_herdr_ios_prefer_chat_v1"
+
+    public static var preferChatMode: Bool {
+        get { UserDefaults.standard.bool(forKey: preferChatKey) }
+        set { UserDefaults.standard.set(newValue, forKey: preferChatKey) }
+    }
 
     public static func loadStore() -> ProfileStoreState {
         if let data = UserDefaults.standard.data(forKey: storeV2Key),

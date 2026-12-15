@@ -17,6 +17,9 @@ struct WorkspacesView: View {
     @State private var renameTabTarget: HerdrPane? = nil
     @State private var renameTabText = ""
 
+    @State private var closeWorkspaceTarget: HerdrWorkspace? = nil
+    @State private var closeTabTarget: HerdrPane? = nil
+
     private var relayDisplay: String {
         if !controller.discovery.relayName.isEmpty { return controller.discovery.relayName }
         let urlStr = controller.discovery.resolvedRelayUrl.isEmpty ? controller.config.relayUrl : controller.discovery.resolvedRelayUrl
@@ -129,10 +132,42 @@ struct WorkspacesView: View {
                 renameTabTarget = nil
             }
         }
+        .alert("关闭工作区？", isPresented: Binding(
+            get: { closeWorkspaceTarget != nil },
+            set: { if !$0 { closeWorkspaceTarget = nil } }
+        )) {
+            Button("取消", role: .cancel) { closeWorkspaceTarget = nil }
+            Button("关闭工作区", role: .destructive) {
+                if let ws = closeWorkspaceTarget {
+                    controller.closeWorkspace(workspaceId: ws.workspaceId)
+                }
+                closeWorkspaceTarget = nil
+            }
+        } message: {
+            if let ws = closeWorkspaceTarget {
+                Text("确定关闭工作区「\(ws.label)」及其中的 \(ws.panes.count) 个 Tab 吗？")
+            }
+        }
+        .alert("关闭 Tab？", isPresented: Binding(
+            get: { closeTabTarget != nil },
+            set: { if !$0 { closeTabTarget = nil } }
+        )) {
+            Button("取消", role: .cancel) { closeTabTarget = nil }
+            Button("关闭", role: .destructive) {
+                if let pane = closeTabTarget {
+                    controller.closeTab(pane: pane)
+                }
+                closeTabTarget = nil
+            }
+        } message: {
+            if let pane = closeTabTarget {
+                Text("确定关闭「\(pane.displayTitle)」（\(pane.paneId)）吗？该终端内正在运行的进程会被终止。")
+            }
+        }
     }
 
     private var headerBar: some View {
-        HStack {
+        HStack(spacing: 2) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Herdr 工作区")
                     .font(.headline.bold())
@@ -148,31 +183,50 @@ struct WorkspacesView: View {
             Spacer()
             if controller.selectedHost != nil {
                 Button {
+                    controller.openDesktop()
+                } label: {
+                    Image(systemName: "desktopcomputer")
+                        .foregroundColor(HerdrColors.green)
+                        .padding(7)
+                }
+                .accessibilityLabel("远程桌面")
+
+                Button {
+                    controller.openDevBrowser()
+                } label: {
+                    Image(systemName: "globe")
+                        .foregroundColor(HerdrColors.accent)
+                        .padding(7)
+                }
+                .accessibilityLabel("电脑开发预览")
+
+                Button {
                     newWorkspaceLabel = ""
                     newWorkspaceCwd = ""
                     showCreateWorkspace = true
                 } label: {
                     Image(systemName: "plus")
                         .foregroundColor(HerdrColors.accent)
-                        .padding(8)
+                        .padding(7)
                 }
+                .accessibilityLabel("新建工作区")
             }
             Button {
                 controller.refreshSnapshotNow()
             } label: {
                 Image(systemName: "arrow.clockwise")
                     .foregroundColor(HerdrColors.textPrimary)
-                    .padding(8)
+                    .padding(7)
             }
             Button {
                 controller.openPairing()
             } label: {
                 Image(systemName: "gearshape")
                     .foregroundColor(HerdrColors.textPrimary)
-                    .padding(8)
+                    .padding(7)
             }
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(HerdrColors.surface)
     }
@@ -284,6 +338,7 @@ struct WorkspacesView: View {
                 }
                 .padding(14)
             }
+            .id("\(controller.activeProfileId)::\(controller.selectedHostId ?? "")")
             .refreshable {
                 controller.refreshSnapshotNow()
             }
@@ -294,48 +349,58 @@ struct WorkspacesView: View {
 
     private func workspaceCard(_ ws: HerdrWorkspace) -> some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Text(ws.label)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundColor(HerdrColors.textPrimary)
-                    .lineLimit(1)
-                Spacer()
-                Button {
-                    renameWorkspaceText = ws.label
-                    renameWorkspaceTarget = ws
-                } label: {
-                    Image(systemName: "pencil")
-                        .font(.caption)
-                        .foregroundColor(HerdrColors.textSecondary)
-                        .padding(5)
-                }
-                Button {
-                    newTabLabel = ""
-                    newTabCwd = ws.panes.first(where: { !($0.cwd ?? "").isEmpty })?.cwd ?? ""
-                    createTabTarget = ws
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "plus")
-                            .font(.caption2.weight(.semibold))
-                        Text("Tab")
-                            .font(.caption2.weight(.medium))
+            SwipeLeftActionRow(
+                actionLabel: "删除工作区",
+                onTrigger: { closeWorkspaceTarget = ws }
+            ) {
+                HStack(spacing: 8) {
+                    Text(ws.label)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(HerdrColors.textPrimary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button {
+                        renameWorkspaceText = ws.label
+                        renameWorkspaceTarget = ws
+                    } label: {
+                        Image(systemName: "pencil")
+                            .font(.caption)
+                            .foregroundColor(HerdrColors.textSecondary)
+                            .padding(5)
                     }
-                    .foregroundColor(HerdrColors.accent)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(HerdrColors.accent.opacity(0.16))
-                    .clipShape(Capsule())
+                    Button {
+                        newTabLabel = ""
+                        newTabCwd = ws.panes.first(where: { !($0.cwd ?? "").isEmpty })?.cwd ?? ""
+                        createTabTarget = ws
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "plus")
+                                .font(.caption2.weight(.semibold))
+                            Text("Tab")
+                                .font(.caption2.weight(.medium))
+                        }
+                        .foregroundColor(HerdrColors.accent)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(HerdrColors.accent.opacity(0.16))
+                        .clipShape(Capsule())
+                    }
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(HerdrColors.surfaceElevated)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(HerdrColors.surfaceElevated.opacity(0.7))
 
             ForEach(Array(ws.panes.enumerated()), id: \.element.id) { idx, pane in
                 if idx > 0 {
                     Divider().background(HerdrColors.border.opacity(0.6))
                 }
-                paneRow(pane)
+                SwipeLeftActionRow(
+                    actionLabel: "关闭 Tab",
+                    onTrigger: { closeTabTarget = pane }
+                ) {
+                    paneRow(pane)
+                }
             }
         }
         .background(HerdrColors.surface)
@@ -345,6 +410,7 @@ struct WorkspacesView: View {
 
     private func paneRow(_ pane: HerdrPane) -> some View {
         let (statusLabel, statusColor) = HerdrColors.formatPaneStatus(pane.status)
+        let isHighlighted = (controller.lastOpenedPaneId == pane.paneId)
         return Button {
             controller.openPane(pane)
         } label: {
@@ -418,6 +484,14 @@ struct WorkspacesView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
+            .background(
+                ZStack {
+                    HerdrColors.surface
+                    if isHighlighted {
+                        HerdrColors.accent.opacity(0.10)
+                    }
+                }
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -437,5 +511,56 @@ struct WorkspacesView: View {
             Spacer()
         }
         .frame(maxWidth: .infinity)
+    }
+}
+
+/// Swipe-left action wrapper that snaps back cleanly and invokes `onTrigger` for confirmation,
+/// rendering the red delete backdrop only while actively swiping left so there is zero red bleed.
+private struct SwipeLeftActionRow<Content: View>: View {
+    let actionLabel: String
+    let onTrigger: () -> Void
+    @ViewBuilder let content: () -> Content
+
+    @State private var offsetX: CGFloat = 0
+
+    var body: some View {
+        ZStack(alignment: .trailing) {
+            if offsetX < -4 {
+                HStack(spacing: 6) {
+                    Spacer()
+                    Image(systemName: "trash")
+                        .font(.subheadline.weight(.semibold))
+                    Text(actionLabel)
+                        .font(.caption.weight(.semibold))
+                }
+                .foregroundColor(.white)
+                .padding(.trailing, 18)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(HerdrColors.red.opacity(0.85))
+            }
+
+            content()
+                .offset(x: offsetX)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 20, coordinateSpace: .local)
+                        .onChanged { value in
+                            let dx = value.translation.width
+                            let dy = value.translation.height
+                            guard abs(dx) > abs(dy) * 1.4, dx < 0 else { return }
+                            offsetX = max(-110, dx)
+                        }
+                        .onEnded { value in
+                            let triggered = offsetX < -68 || value.predictedEndTranslation.width < -110
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                                offsetX = 0
+                            }
+                            if triggered {
+                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                onTrigger()
+                            }
+                        }
+                )
+        }
+        .clipped()
     }
 }

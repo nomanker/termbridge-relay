@@ -211,6 +211,22 @@ final class RelayRuntime: ObservableObject {
         }
     }
 
+    func openRemoteDesktop(host: OnlineHost) {
+        guard config.isConfigured else {
+            lastError = "请先配置中继连接"
+            return
+        }
+        guard host.hostID.hasPrefix("herdr-") else {
+            lastError = "目标主机不是 Herdr Host（需开启「共享本机 Herdr」）"
+            return
+        }
+        MacRemoteDesktopWindowManager.shared.open(
+            config: config,
+            resolvedRelayURL: resolvedRelayURL,
+            host: host
+        )
+    }
+
     /// Resolves the target remote Herdr host for `Cmd+Option+V` clipboard image paste.
     var preferredUploadTargetHost: OnlineHost? {
         let herdrHosts = onlineHosts.filter { $0.hostID.hasPrefix("herdr-") }
@@ -453,6 +469,7 @@ final class RelayRuntime: ObservableObject {
     }
 
     func shutdown() {
+        MacRemoteDesktopWindowManager.shared.closeAll()
         hotKey?.unregister()
         hotKey = nil
         herdrCheckTimer?.invalidate()
@@ -565,6 +582,10 @@ final class RelayRuntime: ObservableObject {
             let encoder = execDir.appendingPathComponent("VncJpegEncoder").path
             if FileManager.default.isExecutableFile(atPath: encoder) {
                 env["TB_VNC_JPEG_ENCODER"] = encoder
+            }
+            let desktopHelper = execDir.appendingPathComponent("DesktopStreamHelper").path
+            if FileManager.default.isExecutableFile(atPath: desktopHelper) {
+                env["TB_DESKTOP_STREAM_HELPER"] = desktopHelper
             }
         }
         proc.environment = env

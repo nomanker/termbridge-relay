@@ -7,21 +7,35 @@ struct TermBridgeHerdrIOSApp: App {
 
     var body: some Scene {
         WindowGroup {
-            Group {
-                switch controller.screen {
-                case .pairing:
+            ZStack {
+                if controller.screen == .pairing {
                     PairingView(controller: controller)
-                case .workspaces:
+                } else {
+                    // Keep WorkspacesView mounted behind PaneView so scroll position is preserved
                     WorkspacesView(controller: controller)
-                case .pane:
-                    if controller.paneViewer != nil {
+                        .opacity(controller.screen == .workspaces ? 1 : 0)
+                        .allowsHitTesting(controller.screen == .workspaces)
+
+                    if controller.screen == .pane, let viewer = controller.paneViewer {
                         PaneView(controller: controller)
-                    } else {
-                        WorkspacesView(controller: controller)
+                            .id("\(controller.activeProfileId)::\(viewer.host.hostId)::\(viewer.pane.paneId)")
+                            .transition(.opacity)
                     }
+
+                    RadialQuickSwitcherOverlay(controller: controller)
                 }
             }
             .preferredColorScheme(.dark)
+            .fullScreenCover(item: $controller.desktopLaunch) { req in
+                RemoteDesktopContainerView(request: req) {
+                    controller.desktopLaunch = nil
+                }
+            }
+            .fullScreenCover(item: $controller.devBrowserLaunch) { req in
+                DevBrowserView(request: req) {
+                    controller.devBrowserLaunch = nil
+                }
+            }
             .onOpenURL { url in
                 if url.scheme?.lowercased() == "termbridge",
                    url.host?.lowercased() == "pair",

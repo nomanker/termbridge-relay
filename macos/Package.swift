@@ -7,6 +7,7 @@ let package = Package(
     products: [
         .executable(name: "TermBridgeHerdrApp", targets: ["TermBridgeHerdrApp"]),
         .executable(name: "VncJpegEncoder", targets: ["VncJpegEncoder"]),
+        .executable(name: "DesktopStreamHelper", targets: ["DesktopStreamHelper"]),
     ],
     targets: [
         .executableTarget(
@@ -16,6 +17,10 @@ let package = Package(
         .executableTarget(
             name: "VncJpegEncoder",
             path: "Sources/VncJpegEncoder"
+        ),
+        .executableTarget(
+            name: "DesktopStreamHelper",
+            path: "Sources/DesktopStreamHelper"
         ),
     ]
 )

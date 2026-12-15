@@ -33,6 +33,7 @@ class VncTunnelClient(
     private val onData: (ByteArray) -> Unit,
     private val onError: (String) -> Unit,
     private val onClose: (String) -> Unit,
+    private val target: String = "vnc",
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val clientInstanceId = UUID.randomUUID().toString()
@@ -168,7 +169,7 @@ class VncTunnelClient(
 
             "host_list_result" -> {
                 if (!streamOpened.get()) {
-                    ws.send(Frame.encodeStreamOpen(streamId, "vnc").toByteString())
+                    ws.send(Frame.encodeStreamOpen(streamId, target).toByteString())
                 }
             }
 

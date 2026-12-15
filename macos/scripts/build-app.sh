@@ -31,6 +31,7 @@ echo "==> 2/4 Building SwiftUI menu bar app (release)..."
 BIN_DIR="$(cd "$MACOS_DIR" && swift build -c release --show-bin-path)"
 SWIFT_BIN="$BIN_DIR/TermBridgeHerdrApp"
 JPEG_BIN="$BIN_DIR/VncJpegEncoder"
+DESKTOP_BIN="$BIN_DIR/DesktopStreamHelper"
 
 echo "==> 3/4 Assembling $APP_BUNDLE..."
 rm -rf "$APP_BUNDLE"
@@ -41,6 +42,9 @@ chmod +x "$APP_BUNDLE/Contents/MacOS/TermBridgeHerdrApp"
 
 cp "$JPEG_BIN" "$APP_BUNDLE/Contents/MacOS/VncJpegEncoder"
 chmod +x "$APP_BUNDLE/Contents/MacOS/VncJpegEncoder"
+
+cp "$DESKTOP_BIN" "$APP_BUNDLE/Contents/MacOS/DesktopStreamHelper"
+chmod +x "$APP_BUNDLE/Contents/MacOS/DesktopStreamHelper"
 
 cp -R "$REPO_ROOT/_build/prod/rel/termbridge_relay/." "$APP_BUNDLE/Contents/Resources/relay/"
 
@@ -87,8 +91,28 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-echo "==> 4/4 Ad-hoc signing $APP_NAME..."
-codesign --force --deep --sign - "$APP_BUNDLE"
+SIGN_IDENTITY="${MACOS_SIGN_IDENTITY:-}"
+if [ -z "$SIGN_IDENTITY" ]; then
+  SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ {print $2; exit}')"
+fi
+if [ -z "$SIGN_IDENTITY" ]; then
+  SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/ {print $2; exit}')"
+fi
+if [ -z "$SIGN_IDENTITY" ]; then
+  SIGN_IDENTITY="-"
+fi
+
+if [ "$SIGN_IDENTITY" = "-" ]; then
+  echo "==> 4/4 Ad-hoc signing $APP_NAME (no Developer/Apple Development cert in Keychain)..."
+else
+  echo "==> 4/4 Signing $APP_NAME with stable identity (preserves macOS TCC permissions across rebuilds)..."
+fi
+
+if [ -f "$APP_BUNDLE/Contents/MacOS/DesktopStreamHelper" ]; then
+  codesign --force --sign "$SIGN_IDENTITY" -i "dev.termbridge.herdr-menu.desktop-helper" \
+    "$APP_BUNDLE/Contents/MacOS/DesktopStreamHelper"
+fi
+codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
 
 ARCH="$(uname -m)"
 ZIP_PATH="$DIST_DIR/TermBridge-Herdr-macos-${ARCH}.zip"

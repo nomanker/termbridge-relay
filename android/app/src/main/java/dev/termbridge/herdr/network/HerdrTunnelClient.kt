@@ -403,6 +403,51 @@ class HerdrTunnelClient(
         }
     }
 
+    /**
+     * Executes a remote file system operation (`list`, `search`, `preview`) over the
+     * `"fs"` gzip-compressed smart stream target.
+     */
+    suspend fun requestFs(
+        req: JSONObject,
+        timeoutMs: Long = 15_000L,
+    ): JSONObject {
+        if (closed) throw IllegalStateException("隧道已断开")
+        awaitReady(minOf(timeoutMs, 8_000L))
+        val ws = webSocket ?: throw IllegalStateException("WebSocket 不可用")
+
+        val streamId = nextStreamId.getAndIncrement()
+        val stream = PendingSmartStream()
+        pendingSmartStreams[streamId] = stream
+
+        try {
+            if (!ws.send(Frame.encodeStreamOpen(streamId, "fs").toByteString())) {
+                throw IllegalStateException("发送 fs stream_open 失败")
+            }
+            withTimeout(minOf(timeoutMs, 5_000L)) {
+                stream.openDeferred.await()
+            }
+
+            val payloadObj = JSONObject(req.toString()).put("gzip", true)
+            val payload = (payloadObj.toString() + "\n").toByteArray(StandardCharsets.UTF_8)
+            if (!ws.send(Frame.encodeStreamData(streamId, payload).toByteString()) ||
+                !ws.send(Frame.encodeStreamHalfClose(streamId).toByteString())
+            ) {
+                throw IllegalStateException("发送 fs 请求失败")
+            }
+
+            val raw = withTimeout(timeoutMs) { stream.rawDeferred.await() }
+            val smart = decodeSmartResponse(raw)
+            val body = smart.body.orEmpty()
+            if (body.isBlank()) throw IllegalStateException("远端文件服务返回空响应")
+            return JSONObject(body)
+        } catch (e: TimeoutCancellationException) {
+            ws.send(Frame.encodeStreamClose(streamId).toByteString())
+            throw IllegalStateException("文件服务请求超时", e)
+        } finally {
+            pendingSmartStreams.remove(streamId)
+        }
+    }
+
     private fun decodeSmartResponse(raw: ByteArray): SmartRpcResponse {
         var nl = -1
         for (i in raw.indices) {

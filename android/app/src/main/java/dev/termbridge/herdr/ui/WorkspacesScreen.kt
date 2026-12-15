@@ -25,12 +25,14 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DesktopMac
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Terminal
@@ -81,7 +83,9 @@ fun WorkspacesScreen(
     onSelectHost: (RemoteHost) -> Unit,
     onRefresh: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenFiles: () -> Unit,
     onOpenDesktop: () -> Unit,
+    onOpenDevPreview: () -> Unit,
     onOpenPane: (HerdrPane) -> Unit,
     onCreateWorkspace: (label: String, cwd: String) -> Unit,
     onRenameWorkspace: (workspaceId: String, newLabel: String) -> Unit,
@@ -159,6 +163,16 @@ fun WorkspacesScreen(
                 }
             }
             if (state.selectedHost != null) {
+                IconButton(onClick = onOpenFiles) {
+                    Icon(
+                        imageVector = Icons.Default.FolderOpen,
+                        contentDescription = "浏览电脑文件",
+                        tint = HerdrColors.Amber,
+                    )
+                }
+                IconButton(onClick = onOpenDevPreview) {
+                    Icon(imageVector = Icons.Default.Language, contentDescription = "电脑开发预览")
+                }
                 IconButton(onClick = onOpenDesktop) {
                     Icon(
                         imageVector = Icons.Default.DesktopMac,

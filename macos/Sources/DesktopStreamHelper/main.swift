@@ -1,0 +1,761 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import CoreMedia
+import CoreVideo
+import Foundation
+import ScreenCaptureKit
+import VideoToolbox
+
+// Low-latency macOS hardware H.264 desktop streamer + CGEvent input injector.
+// Framed binary protocol on stdin/stdout matching Elixir Port `{:packet, 4}`:
+//   Each packet: [len:u32be][type:u8][payload...]
+//
+// Downstream (Helper -> Elixir -> Android):
+//   0x01 HELLO JSON
+//   0x02 H264_KEYFRAME  [tsMs:u64be][annexB SPS+PPS+IDR...]
+//   0x03 H264_DELTA     [tsMs:u64be][annexB P-frame...]
+//   0x04 STATUS/STATS/ERROR JSON
+//
+// Upstream (Android -> Elixir -> Helper):
+//   0x10 CONFIG JSON    {"preset":"smooth","maxWidth":1280,"fps":30,"bitrateKbps":1000}
+//   0x11 REQUEST_KEYFRAME
+//   0x12 MOUSE          [action:u8][xNorm:u16be][yNorm:u16be][buttons:u8][scrollDx:i16be][scrollDy:i16be]
+//   0x13 KEY/TEXT JSON  {"t":"text","text":"..."} | {"t":"key","key":"..."}
+
+private let MSG_HELLO: UInt8 = 0x01
+private let MSG_KEYFRAME: UInt8 = 0x02
+private let MSG_DELTA: UInt8 = 0x03
+private let MSG_STATUS: UInt8 = 0x04
+
+private let CMD_CONFIG: UInt8 = 0x10
+private let CMD_REQ_KEYFRAME: UInt8 = 0x11
+private let CMD_MOUSE: UInt8 = 0x12
+private let CMD_KEY: UInt8 = 0x13
+
+private let ANNEX_B_START = Data([0x00, 0x00, 0x00, 0x01])
+
+// --- Binary I/O ---
+
+private let stdoutLock = NSLock()
+
+@inline(__always)
+private func readExact(fd: Int32, count: Int) -> Data? {
+    if count == 0 { return Data() }
+    var data = Data(count: count)
+    let ok = data.withUnsafeMutableBytes { raw -> Bool in
+        guard let base = raw.baseAddress else { return false }
+        var offset = 0
+        while offset < count {
+            let n = read(fd, base.advanced(by: offset), count - offset)
+            if n <= 0 {
+                if n < 0 && errno == EINTR { continue }
+                return false
+            }
+            offset += n
+        }
+        return true
+    }
+    return ok ? data : nil
+}
+
+@inline(__always)
+private func writeAll(fd: Int32, bytes: UnsafeRawPointer, count: Int) -> Bool {
+    var offset = 0
+    while offset < count {
+        let n = write(fd, bytes.advanced(by: offset), count - offset)
+        if n <= 0 {
+            if n < 0 && errno == EINTR { continue }
+            return false
+        }
+        offset += n
+    }
+    return true
+}
+
+private func sendPacket(type: UInt8, payload: Data) {
+    stdoutLock.lock()
+    defer { stdoutLock.unlock() }
+    var totalLen = UInt32(1 + payload.count).bigEndian
+    var header = Data(count: 5)
+    withUnsafeBytes(of: &totalLen) { header.replaceSubrange(0..<4, with: $0) }
+    header[4] = type
+    let okHeader = header.withUnsafeBytes { raw in
+        writeAll(fd: STDOUT_FILENO, bytes: raw.baseAddress!, count: 5)
+    }
+    if !okHeader { _exit(0) }
+    if !payload.isEmpty {
+        let okBody = payload.withUnsafeBytes { raw in
+            writeAll(fd: STDOUT_FILENO, bytes: raw.baseAddress!, count: payload.count)
+        }
+        if !okBody { _exit(0) }
+    }
+}
+
+private func sendJson(type: UInt8, dict: [String: Any]) {
+    if let data = try? JSONSerialization.data(withJSONObject: dict, options: []) {
+        sendPacket(type: type, payload: data)
+    }
+}
+
+private func readU32BE(_ data: Data, at offset: Int) -> UInt32 {
+    return (UInt32(data[offset]) << 24)
+        | (UInt32(data[offset + 1]) << 16)
+        | (UInt32(data[offset + 2]) << 8)
+        | UInt32(data[offset + 3])
+}
+
+private func readU16BE(_ data: Data, at offset: Int) -> UInt16 {
+    return (UInt16(data[offset]) << 8) | UInt16(data[offset + 1])
+}
+
+private func readI16BE(_ data: Data, at offset: Int) -> Int16 {
+    return Int16(bitPattern: readU16BE(data, at: offset))
+}
+
+// --- Hardware VideoToolbox H.264 Encoder ---
+
+private final class H264Encoder {
+    private var session: VTCompressionSession?
+    private let width: Int
+    private let height: Int
+    private let fps: Int
+    private let bitrateKbps: Int
+    private let onEncoded: (Bool, UInt64, Data) -> Void
+    private var forceNextKey = true
+    private let lock = NSLock()
+
+    init?(width: Int, height: Int, fps: Int, bitrateKbps: Int, onEncoded: @escaping (Bool, UInt64, Data) -> Void) {
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.bitrateKbps = bitrateKbps
+        self.onEncoded = onEncoded
+
+        let encoderSpec: [CFString: Any] = [
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true,
+        ]
+        var sess: VTCompressionSession?
+        let status = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: Int32(width),
+            height: Int32(height),
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: encoderSpec as CFDictionary,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &sess
+        )
+        guard status == noErr, let created = sess else {
+            return nil
+        }
+        self.session = created
+
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Main_AutoLevel)
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 4))
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 4.0))
+
+        let bps = max(250_000, bitrateKbps * 1000)
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bps))
+        let maxBytesPerSec = Int(Double(bps) / 8.0 * 1.45)
+        let limits: [NSNumber] = [NSNumber(value: maxBytesPerSec), NSNumber(value: 1)]
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
+
+        VTCompressionSessionPrepareToEncodeFrames(created)
+    }
+
+    func requestKeyframe() {
+        lock.lock()
+        forceNextKey = true
+        lock.unlock()
+    }
+
+    func encode(pixelBuffer: CVPixelBuffer, pts: CMTime, tsMs: UInt64) {
+        lock.lock()
+        guard let sess = session else {
+            lock.unlock()
+            return
+        }
+        let needKey = forceNextKey
+        forceNextKey = false
+        lock.unlock()
+
+        var frameProps: CFDictionary? = nil
+        if needKey {
+            frameProps = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
+        }
+
+        let callback = self.onEncoded
+        VTCompressionSessionEncodeFrame(
+            sess,
+            imageBuffer: pixelBuffer,
+            presentationTimeStamp: pts,
+            duration: CMTime.invalid,
+            frameProperties: frameProps,
+            infoFlagsOut: nil
+        ) { status, _, sampleBuffer in
+            guard status == noErr, let sample = sampleBuffer else { return }
+            guard let (isKey, annexB) = Self.extractAnnexB(from: sample), !annexB.isEmpty else { return }
+            callback(isKey, tsMs, annexB)
+        }
+    }
+
+    func close() {
+        lock.lock()
+        let sess = session
+        session = nil
+        lock.unlock()
+        if let s = sess {
+            VTCompressionSessionInvalidate(s)
+        }
+    }
+
+    private static func extractAnnexB(from sampleBuffer: CMSampleBuffer) -> (Bool, Data)? {
+        var isKey = true
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]],
+           let first = attachments.first,
+           let notSync = first[kCMSampleAttachmentKey_NotSync] as? Bool {
+            isKey = !notSync
+        }
+
+        var out = Data()
+        if isKey, let desc = CMSampleBufferGetFormatDescription(sampleBuffer) {
+            var paramCount: Int = 0
+            CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                desc,
+                parameterSetIndex: 0,
+                parameterSetPointerOut: nil,
+                parameterSetSizeOut: nil,
+                parameterSetCountOut: &paramCount,
+                nalUnitHeaderLengthOut: nil
+            )
+            for idx in 0..<paramCount {
+                var ptr: UnsafePointer<UInt8>?
+                var size: Int = 0
+                let st = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                    desc,
+                    parameterSetIndex: idx,
+                    parameterSetPointerOut: &ptr,
+                    parameterSetSizeOut: &size,
+                    parameterSetCountOut: nil,
+                    nalUnitHeaderLengthOut: nil
+                )
+                if st == noErr, let p = ptr, size > 0 {
+                    out.append(ANNEX_B_START)
+                    out.append(p, count: size)
+                }
+            }
+        }
+
+        guard let block = CMSampleBufferGetDataBuffer(sampleBuffer) else { return nil }
+        var totalLen: Int = 0
+        var dataPtr: UnsafeMutablePointer<Int8>?
+        guard CMBlockBufferGetDataPointer(
+            block,
+            atOffset: 0,
+            lengthAtOffsetOut: nil,
+            totalLengthOut: &totalLen,
+            dataPointerOut: &dataPtr
+        ) == noErr, let base = dataPtr else { return nil }
+
+        let rawPtr = UnsafeRawPointer(base)
+        var offset = 0
+        while offset + 4 <= totalLen {
+            var naluLenBE: UInt32 = 0
+            memcpy(&naluLenBE, rawPtr.advanced(by: offset), 4)
+            let naluLen = Int(UInt32(bigEndian: naluLenBE))
+            offset += 4
+            if naluLen <= 0 || offset + naluLen > totalLen {
+                break
+            }
+            out.append(ANNEX_B_START)
+            out.append(rawPtr.advanced(by: offset).assumingMemoryBound(to: UInt8.self), count: naluLen)
+            offset += naluLen
+        }
+        return (isKey, out)
+    }
+}
+
+// --- macOS CGEvent Input Injector ---
+
+private final class InputInjector {
+    private let queue = DispatchQueue(label: "termbridge.desktop.input")
+    private var displayBounds: CGRect = CGDisplayBounds(CGMainDisplayID())
+    private var leftDown = false
+    private var rightDown = false
+
+    func updateDisplayBounds(_ rect: CGRect) {
+        queue.async { self.displayBounds = rect }
+    }
+
+    func handleMousePacket(_ payload: Data) {
+        guard payload.count >= 10 else { return }
+        let action = payload[0]
+        let xNorm = Double(readU16BE(payload, at: 1)) / 65535.0
+        let yNorm = Double(readU16BE(payload, at: 3)) / 65535.0
+        let scrollDx = Int32(readI16BE(payload, at: 6))
+        let scrollDy = Int32(readI16BE(payload, at: 8))
+
+        queue.async {
+            let bounds = self.displayBounds
+            let px = bounds.origin.x + max(0.0, min(1.0, xNorm)) * bounds.size.width
+            let py = bounds.origin.y + max(0.0, min(1.0, yNorm)) * bounds.size.height
+            let pt = CGPoint(x: px, y: py)
+
+            switch action {
+            case 0: // move / drag
+                let type: CGEventType = self.leftDown ? .leftMouseDragged : (self.rightDown ? .rightMouseDragged : .mouseMoved)
+                let btn: CGMouseButton = self.rightDown ? .right : .left
+                CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: btn)?.post(tap: .cghidEventTap)
+
+            case 1: // left down
+                self.leftDown = true
+                CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+
+            case 2: // left up
+                self.leftDown = false
+                CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+
+            case 3: // right down
+                self.rightDown = true
+                CGEvent(mouseEventSource: nil, mouseType: .rightMouseDown, mouseCursorPosition: pt, mouseButton: .right)?.post(tap: .cghidEventTap)
+
+            case 4: // right up
+                self.rightDown = false
+                CGEvent(mouseEventSource: nil, mouseType: .rightMouseUp, mouseCursorPosition: pt, mouseButton: .right)?.post(tap: .cghidEventTap)
+
+            case 5: // scroll
+                CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+                if let scroll = CGEvent(
+                    scrollWheelEvent2Source: nil,
+                    units: .pixel,
+                    wheelCount: 2,
+                    wheel1: scrollDy,
+                    wheel2: scrollDx,
+                    wheel3: 0
+                ) {
+                    scroll.post(tap: .cghidEventTap)
+                }
+
+            case 6: // atomic left click
+                CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+                let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left)
+                down?.setIntegerValueField(.mouseEventClickState, value: 1)
+                down?.post(tap: .cghidEventTap)
+                let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left)
+                up?.setIntegerValueField(.mouseEventClickState, value: 1)
+                up?.post(tap: .cghidEventTap)
+
+            case 7: // atomic right click
+                CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .right)?.post(tap: .cghidEventTap)
+                CGEvent(mouseEventSource: nil, mouseType: .rightMouseDown, mouseCursorPosition: pt, mouseButton: .right)?.post(tap: .cghidEventTap)
+                CGEvent(mouseEventSource: nil, mouseType: .rightMouseUp, mouseCursorPosition: pt, mouseButton: .right)?.post(tap: .cghidEventTap)
+
+            case 8: // double click
+                CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+                for count in 1...2 {
+                    let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left)
+                    down?.setIntegerValueField(.mouseEventClickState, value: Int64(count))
+                    down?.post(tap: .cghidEventTap)
+                    let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left)
+                    up?.setIntegerValueField(.mouseEventClickState, value: Int64(count))
+                    up?.post(tap: .cghidEventTap)
+                }
+
+            default:
+                break
+            }
+        }
+    }
+
+    func handleKeyJson(_ payload: Data) {
+        guard let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
+              let kind = obj["t"] as? String else { return }
+
+        queue.async {
+            if kind == "text", let text = obj["text"] as? String, !text.isEmpty {
+                self.injectUnicodeString(text)
+            } else if kind == "key", let key = obj["key"] as? String {
+                self.injectSpecialKey(key)
+            } else if kind == "raw_key", let keyCode = (obj["keyCode"] as? NSNumber)?.uint16Value {
+                var flags: CGEventFlags = []
+                let mask = (obj["flags"] as? NSNumber)?.uint32Value ?? 0
+                if (mask & 1) != 0 { flags.insert(.maskCommand) }
+                if (mask & 2) != 0 { flags.insert(.maskShift) }
+                if (mask & 4) != 0 { flags.insert(.maskAlternate) }
+                if (mask & 8) != 0 { flags.insert(.maskControl) }
+                self.postKey(code: CGKeyCode(keyCode), flags: flags)
+            }
+        }
+    }
+
+    private func injectUnicodeString(_ text: String) {
+        let utf16 = Array(text.utf16)
+        // Post in small chunks (16 UTF-16 code units) so macOS apps accept long Chinese/English strings reliably
+        var idx = 0
+        while idx < utf16.count {
+            let end = min(utf16.count, idx + 16)
+            var slice = Array(utf16[idx..<end])
+            if let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true) {
+                down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+                down.post(tap: .cghidEventTap)
+            }
+            if let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
+                up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+                up.post(tap: .cghidEventTap)
+            }
+            idx = end
+        }
+    }
+
+    private func postKey(code: CGKeyCode, flags: CGEventFlags = []) {
+        if let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true) {
+            down.flags = flags
+            down.post(tap: .cghidEventTap)
+        }
+        if let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) {
+            up.flags = flags
+            up.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func injectSpecialKey(_ key: String) {
+        switch key {
+        case "enter", "return": postKey(code: 36)
+        case "tab": postKey(code: 48)
+        case "space": postKey(code: 49)
+        case "backspace": postKey(code: 51)
+        case "delete": postKey(code: 117)
+        case "esc", "escape": postKey(code: 53)
+        case "left": postKey(code: 123)
+        case "right": postKey(code: 124)
+        case "down": postKey(code: 125)
+        case "up": postKey(code: 126)
+        case "cmd_c": postKey(code: 8, flags: .maskCommand)
+        case "cmd_v": postKey(code: 9, flags: .maskCommand)
+        case "cmd_x": postKey(code: 7, flags: .maskCommand)
+        case "cmd_a": postKey(code: 0, flags: .maskCommand)
+        case "cmd_z": postKey(code: 6, flags: .maskCommand)
+        case "cmd_s": postKey(code: 1, flags: .maskCommand)
+        case "cmd_f": postKey(code: 3, flags: .maskCommand)
+        case "cmd_w": postKey(code: 13, flags: .maskCommand)
+        case "cmd_t": postKey(code: 17, flags: .maskCommand)
+        case "cmd_r": postKey(code: 15, flags: .maskCommand)
+        case "cmd_l": postKey(code: 37, flags: .maskCommand)
+        case "cmd_tab": postKey(code: 48, flags: .maskCommand)
+        case "ctrl_c": postKey(code: 8, flags: .maskControl)
+        case "ctrl_d": postKey(code: 2, flags: .maskControl)
+        case "ctrl_l": postKey(code: 37, flags: .maskControl)
+        case "space_left": postKey(code: 123, flags: .maskControl)
+        case "space_right": postKey(code: 124, flags: .maskControl)
+        case "mission_control": postKey(code: 126, flags: .maskControl)
+        default: break
+        }
+    }
+}
+
+// --- ScreenCaptureKit Stream Controller ---
+
+private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamDelegate {
+    private let videoQueue = DispatchQueue(label: "termbridge.desktop.capture", qos: .userInteractive)
+    private let stateLock = NSLock()
+    private let input = InputInjector()
+
+    private var scStream: SCStream?
+    private var encoder: H264Encoder?
+    private var lastKeyframePayload: Data?
+
+    private var preset: String = "smooth"
+    private var maxWidth: Int = 1280
+    private var fps: Int = 30
+    private var bitrateKbps: Int = 1000
+
+    private var encWidth: Int = 1280
+    private var encHeight: Int = 800
+
+    // Telemetry counters
+    private var windowStartMs: UInt64 = DesktopStreamController.nowMs()
+    private var windowFrames: Int = 0
+    private var windowBytes: Int = 0
+
+    func startOrReconfigure(preset: String?, maxWidth: Int?, fps: Int?, bitrateKbps: Int?) {
+        stateLock.lock()
+        if let p = preset, !p.isEmpty { self.preset = p }
+        if let mw = maxWidth { self.maxWidth = max(480, min(2560, mw)) }
+        if let f = fps { self.fps = max(10, min(60, f)) }
+        if let br = bitrateKbps { self.bitrateKbps = max(250, min(6000, br)) }
+        stateLock.unlock()
+
+        Task {
+            await self.rebuildStream()
+        }
+    }
+
+    func requestKeyframe() {
+        stateLock.lock()
+        let cached = lastKeyframePayload
+        let enc = encoder
+        stateLock.unlock()
+
+        if let cachedPacket = cached {
+            sendPacket(type: MSG_KEYFRAME, payload: cachedPacket)
+        }
+        enc?.requestKeyframe()
+    }
+
+    func handleMouse(_ payload: Data) {
+        input.handleMousePacket(payload)
+    }
+
+    func handleKey(_ payload: Data) {
+        input.handleKeyJson(payload)
+    }
+
+    private func rebuildStream() async {
+        // Check macOS Screen Recording permission first
+        if !CGPreflightScreenCaptureAccess() {
+            _ = CGRequestScreenCaptureAccess()
+            let axOk = AXIsProcessTrusted()
+            sendJson(type: MSG_STATUS, dict: [
+                "t": "permission_required",
+                "screen": false,
+                "accessibility": axOk,
+                "message": "请在 Mac「系统设置 → 隐私与安全性 → 屏幕录制」中勾选 TermBridge Herdr（授权后重进远程桌面即可）",
+            ])
+            return
+        }
+
+        // Stop previous capture session cleanly
+        let (oldStream, oldEncoder, targetMaxW, targetFps, targetBr, activePreset) = stateLock.withLock {
+            let s = scStream
+            let e = encoder
+            scStream = nil
+            encoder = nil
+            lastKeyframePayload = nil
+            return (s, e, maxWidth, fps, bitrateKbps, preset)
+        }
+
+        if let old = oldStream {
+            try? await old.stopCapture()
+        }
+        oldEncoder?.close()
+
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            let mainId = CGMainDisplayID()
+            guard let display = content.displays.first(where: { $0.displayID == mainId }) ?? content.displays.first else {
+                sendJson(type: MSG_STATUS, dict: [
+                    "t": "error",
+                    "message": "Mac 未检测到可用显示器",
+                ])
+                return
+            }
+
+            let bounds = CGDisplayBounds(display.displayID)
+            input.updateDisplayBounds(bounds)
+
+            // Display dimensions in points -> scale to target pixel width (always even for H.264)
+            let dispW = max(1, Int(display.width))
+            let dispH = max(1, Int(display.height))
+            let nativeScale = max(1.0, Double(CGDisplayModeCopyPixelWidthCompat(display.displayID)) / Double(dispW))
+            let nativeW = Int(Double(dispW) * nativeScale)
+            let outW = max(320, (min(nativeW, targetMaxW) / 2) * 2)
+            let outH = max(240, (Int((Double(outW) * Double(dispH) / Double(dispW)).rounded()) / 2) * 2)
+
+            guard let newEncoder = H264Encoder(
+                width: outW,
+                height: outH,
+                fps: targetFps,
+                bitrateKbps: targetBr,
+                onEncoded: { [weak self] isKey, tsMs, annexB in
+                    self?.emitEncodedFrame(isKey: isKey, tsMs: tsMs, annexB: annexB)
+                }
+            ) else {
+                sendJson(type: MSG_STATUS, dict: [
+                    "t": "error",
+                    "message": "VideoToolbox 硬件 H.264 编码器初始化失败",
+                ])
+                return
+            }
+
+            let filter = SCContentFilter(display: display, excludingWindows: [])
+            let cfg = SCStreamConfiguration()
+            cfg.width = outW
+            cfg.height = outH
+            cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(targetFps))
+            cfg.showsCursor = true
+            cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            cfg.queueDepth = 3
+
+            let stream = SCStream(filter: filter, configuration: cfg, delegate: self)
+            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
+            try await stream.startCapture()
+
+            stateLock.withLock {
+                self.scStream = stream
+                self.encoder = newEncoder
+                self.encWidth = outW
+                self.encHeight = outH
+            }
+
+            let axOk = AXIsProcessTrusted()
+            if !axOk {
+                let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+                _ = AXIsProcessTrustedWithOptions(opts)
+            }
+
+            sendJson(type: MSG_HELLO, dict: [
+                "v": 1,
+                "codec": "h264",
+                "preset": activePreset,
+                "width": outW,
+                "height": outH,
+                "displayWidth": dispW,
+                "displayHeight": dispH,
+                "fps": targetFps,
+                "bitrateKbps": targetBr,
+                "screenPermission": true,
+                "accessibility": axOk,
+            ])
+        } catch {
+            sendJson(type: MSG_STATUS, dict: [
+                "t": "error",
+                "message": "ScreenCaptureKit 启动失败: \(error.localizedDescription)",
+            ])
+        }
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, sampleBuffer.isValid else { return }
+        // Only encode complete frames with actual pixel updates (0 KB/s when idle!)
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+           let statusRaw = attachments.first?[.status] as? Int,
+           let status = SCFrameStatus(rawValue: statusRaw),
+           status != .complete {
+            return
+        }
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let tsMs = Self.nowMs()
+
+        stateLock.lock()
+        let enc = encoder
+        stateLock.unlock()
+        enc?.encode(pixelBuffer: pixelBuffer, pts: pts, tsMs: tsMs)
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        sendJson(type: MSG_STATUS, dict: [
+            "t": "error",
+            "message": "屏幕采集已中断: \(error.localizedDescription)",
+        ])
+    }
+
+    private func emitEncodedFrame(isKey: Bool, tsMs: UInt64, annexB: Data) {
+        var payload = Data(capacity: 8 + annexB.count)
+        var tsBE = tsMs.bigEndian
+        withUnsafeBytes(of: &tsBE) { payload.append(contentsOf: $0) }
+        payload.append(annexB)
+
+        if isKey {
+            stateLock.lock()
+            lastKeyframePayload = payload
+            stateLock.unlock()
+        }
+
+        sendPacket(type: isKey ? MSG_KEYFRAME : MSG_DELTA, payload: payload)
+
+        // Update periodic telemetry (~every 2 seconds)
+        let now = Self.nowMs()
+        var statsToSend: [String: Any]?
+        stateLock.lock()
+        windowFrames += 1
+        windowBytes += payload.count
+        let elapsed = now >= windowStartMs ? (now - windowStartMs) : 0
+        if elapsed >= 2000 {
+            let fpsNow = Double(windowFrames) * 1000.0 / Double(elapsed)
+            let kbpsNow = Double(windowBytes * 8) / Double(elapsed)
+            let avgKb = windowFrames > 0 ? (Double(windowBytes) / Double(windowFrames) / 1024.0) : 0.0
+            statsToSend = [
+                "t": "stats",
+                "fps": Int(fpsNow.rounded()),
+                "kbps": Int(kbpsNow.rounded()),
+                "avgFrameKb": (avgKb * 10.0).rounded() / 10.0,
+                "w": encWidth,
+                "h": encHeight,
+                "preset": preset,
+                "accessibility": AXIsProcessTrusted(),
+            ]
+            windowStartMs = now
+            windowFrames = 0
+            windowBytes = 0
+        }
+        stateLock.unlock()
+
+        if let stats = statsToSend {
+            sendJson(type: MSG_STATUS, dict: stats)
+        }
+    }
+
+    private func CGDisplayModeCopyPixelWidthCompat(_ displayID: CGDirectDisplayID) -> Int {
+        if let mode = CGDisplayCopyDisplayMode(displayID) {
+            return mode.pixelWidth
+        }
+        return Int(CGDisplayPixelsWide(displayID))
+    }
+
+    private static func nowMs() -> UInt64 {
+        return UInt64(Date().timeIntervalSince1970 * 1000.0)
+    }
+}
+
+// --- Entry Point & Stdin Command Loop ---
+
+private let controller = DesktopStreamController()
+
+// Start default "smooth" capture immediately (1280px, 30 FPS, ~1000 kbps => ~6-15 KB/frame)
+controller.startOrReconfigure(preset: "smooth", maxWidth: 1280, fps: 30, bitrateKbps: 1000)
+
+DispatchQueue.global(qos: .userInitiated).async {
+    while true {
+        guard let lenData = readExact(fd: STDIN_FILENO, count: 4) else {
+            _exit(0)
+        }
+        let packetLen = Int(readU32BE(lenData, at: 0))
+        if packetLen < 1 || packetLen > 2 * 1024 * 1024 {
+            _exit(0)
+        }
+        guard let body = readExact(fd: STDIN_FILENO, count: packetLen) else {
+            _exit(0)
+        }
+        let msgType = body[0]
+        let payload = body.count > 1 ? body.subdata(in: 1..<body.count) : Data()
+
+        switch msgType {
+        case CMD_CONFIG:
+            if let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] {
+                controller.startOrReconfigure(
+                    preset: obj["preset"] as? String,
+                    maxWidth: obj["maxWidth"] as? Int,
+                    fps: obj["fps"] as? Int,
+                    bitrateKbps: obj["bitrateKbps"] as? Int
+                )
+            }
+        case CMD_REQ_KEYFRAME:
+            controller.requestKeyframe()
+        case CMD_MOUSE:
+            controller.handleMouse(payload)
+        case CMD_KEY:
+            controller.handleKey(payload)
+        default:
+            break
+        }
+    }
+}
+
+dispatchMain()

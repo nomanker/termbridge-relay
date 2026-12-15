@@ -38,11 +38,27 @@ enum RemoteDownloadState {
     case failed(String)
 }
 
+struct DesktopLaunchRequest: Identifiable, Equatable {
+    let id = UUID()
+    let config: PairingConfig
+    let hostId: String
+    let hostName: String
+    var preferVnc: Bool = false
+}
+
+struct DevBrowserLaunchRequest: Identifiable, Equatable {
+    let id = UUID()
+    let config: PairingConfig
+    let hostId: String
+    let hostName: String
+    let initialUrl: String
+}
+
 struct PaneViewerState {
     let host: RemoteHost
     var pane: HerdrPane
     var mode: PaneReadMode = .live
-    var historyLines: Int = 300
+    var historyLines: Int = 200
     var compactMobile: Bool = true
     var mobileDocument = MobilePaneDocument(blocks: [])
     var detectedFiles: [DetectedFile] = []
@@ -60,6 +76,13 @@ struct PaneViewerState {
     var mobileWidthCols: Int? = nil
     var desktopCols: Int? = nil
     var mobileWidthUpdating: Bool = false
+
+    // Agent Chat mode state (v0.10.8 - v0.10.14)
+    var chatMode: Bool = false
+    var chatSnapshot: AgentChatSnapshot? = nil
+    var chatLimit: Int = 24
+    var chatLoading: Bool = false
+    var pendingChatMessage: String? = nil
 }
 
 @MainActor
@@ -78,6 +101,15 @@ final class AppController: ObservableObject {
     @Published var latestReleaseTag: String? = nil
     @Published var latestReleaseURL: URL? = nil
 
+    // Feature parity state (v0.10.12 - v0.11.0)
+    @Published var preferChatMode: Bool = false
+    @Published var lastOpenedPaneId: String? = nil
+    @Published var cachedHostSnapshots: [String: CachedHostSnapshot] = [:]
+    @Published var recentTabs: [RecentTabEntry] = []
+    @Published var previewingProfileIds: Set<String> = []
+    @Published var desktopLaunch: DesktopLaunchRequest? = nil
+    @Published var devBrowserLaunch: DevBrowserLaunchRequest? = nil
+
     private let discoveryClient = RelayDiscoveryClient()
     private let diagHostClient = PhoneDiagHostClient()
     private var activeTunnel: HerdrTunnelClient?
@@ -89,6 +121,7 @@ final class AppController: ObservableObject {
     private var inForeground: Bool = true
     private var lastSnapshotEtag: String? = nil
     private var lastPaneEtag: String? = nil
+    private var lastChatEtag: String? = nil
     private var paneIdleStreak: Int = 0
 
     var diagHostId: String { diagHostClient.hostId }
@@ -102,7 +135,7 @@ final class AppController: ObservableObject {
     }
 
     static var appVersion: String {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.10.7"
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.11.0"
     }
 
     init() {
@@ -114,6 +147,9 @@ final class AppController: ObservableObject {
         self.screen = saved.isValid ? .workspaces : .pairing
         self.selectedHostId = saved.preferredHostId.isEmpty ? nil : saved.preferredHostId
         self.remoteDiagEnabled = AppDiagnostics.shared.isRemoteDiagEnabled
+        self.preferChatMode = PairingStore.preferChatMode
+        self.cachedHostSnapshots = QuickSwitchStore.loadSnapshots()
+        self.recentTabs = QuickSwitchStore.loadRecentTabs()
 
         AppDiagnostics.shared.configure { [weak self] in
             guard let self else { return [:] }
@@ -125,6 +161,7 @@ final class AppController: ObservableObject {
                 "onlineHosts": self.discovery.hosts.count,
                 "selectedHostId": self.selectedHostId ?? "",
                 "activePaneId": self.paneViewer?.pane.paneId ?? "",
+                "chatMode": self.paneViewer?.chatMode ?? false,
                 "diagHostId": self.diagHostClient.hostId,
                 "lastDiscoveryError": self.discovery.error ?? "",
                 "lastPaneError": self.paneViewer?.error ?? "",
@@ -148,6 +185,8 @@ final class AppController: ObservableObject {
         }
         checkGitHubRelease(silent: true)
     }
+
+    // MARK: - Profile Management
 
     func applyConfig(_ newConfig: PairingConfig) {
         let cleaned = PairingConfig(
@@ -249,6 +288,10 @@ final class AppController: ObservableObject {
         snapshotError = nil
         snapshotLoading = false
         paneViewer = nil
+        lastOpenedPaneId = nil
+        lastSnapshotEtag = nil
+        lastPaneEtag = nil
+        lastChatEtag = nil
 
         if active.isValid {
             discoveryClient.connect(config: active)
@@ -285,6 +328,7 @@ final class AppController: ObservableObject {
         snapshot = nil
         snapshotError = nil
         paneViewer = nil
+        lastOpenedPaneId = nil
         screen = .pairing
     }
 
@@ -307,7 +351,7 @@ final class AppController: ObservableObject {
         diagHostClient.ensureConnectedNow()
         startSnapshotPolling()
         if screen == .pane, let viewer = paneViewer {
-            if viewer.mode == .live {
+            if viewer.chatMode || viewer.mode == .live {
                 startPanePolling(hostId: viewer.host.hostId, paneId: viewer.pane.paneId)
             }
         } else if selectedHostId != nil {
@@ -315,25 +359,58 @@ final class AppController: ObservableObject {
         }
     }
 
+    // MARK: - Remote Desktop & Dev Browser Launchers
+
+    func openDesktop(host: RemoteHost? = nil, preferVnc: Bool = false) {
+        guard let target = host ?? selectedHost else { return }
+        desktopLaunch = DesktopLaunchRequest(
+            config: config,
+            hostId: target.hostId,
+            hostName: target.name,
+            preferVnc: preferVnc
+        )
+    }
+
+    func openDevBrowser(host: RemoteHost? = nil, initialUrl: String = "") {
+        guard let target = host ?? selectedHost ?? paneViewer?.host else { return }
+        devBrowserLaunch = DevBrowserLaunchRequest(
+            config: config,
+            hostId: target.hostId,
+            hostName: target.name,
+            initialUrl: initialUrl
+        )
+    }
+
+    func openUrl(_ rawUrl: String) {
+        if let normalized = DevUrlPolicy.normalize(rawUrl) {
+            openDevBrowser(initialUrl: normalized)
+            return
+        }
+        if let url = URL(string: rawUrl) {
+            UIApplication.shared.open(url)
+        }
+    }
+
+    // MARK: - Hosts, Workspaces & Swipe-to-Close
+
     func selectHost(_ host: RemoteHost) {
         guard host.isHerdrTunnel else { return }
-        if selectedHostId == host.hostId && snapshot != nullSnapshotCheck() {
+        if selectedHostId == host.hostId && snapshot != nil {
             refreshSnapshotNow()
             return
         }
         closeActiveTunnel()
         selectedHostId = host.hostId
-        snapshot = nil
+        lastSnapshotEtag = nil
+        snapshot = cachedHostSnapshots["\(activeProfileId)::\(host.hostId)"]?.toHerdrSnapshot()
         snapshotError = nil
-        snapshotLoading = true
+        snapshotLoading = snapshot == nil
         refreshSnapshotNow()
     }
 
-    private func nullSnapshotCheck() -> HerdrSnapshot? { nil }
-
     func refreshSnapshotNow() {
         guard let hostId = selectedHostId else { return }
-        Task { await loadSnapshot(hostId: hostId, showSpinner: true) }
+        Task { await loadSnapshot(hostId: hostId, showSpinner: snapshot == nil) }
     }
 
     func createWorkspace(label: String, cwd: String, openAfterCreate: Bool = true) {
@@ -344,9 +421,7 @@ final class AppController: ObservableObject {
                 let createdRef = try await tunnel.createWorkspace(label: label, cwd: cwd)
                 let snap = try await tunnel.snapshot()
                 guard selectedHostId == hostId else { return }
-                snapshot = snap
-                snapshotLoading = false
-                snapshotError = nil
+                applySnapshot(snap, hostId: hostId)
                 if openAfterCreate {
                     let target = snap.workspaces.flatMap(\.panes)
                         .first { $0.paneId == createdRef || (createdRef != nil && $0.tabId == createdRef) }
@@ -369,10 +444,26 @@ final class AppController: ObservableObject {
             do {
                 let tunnel = await getOrCreateTunnel(hostId: hostId)
                 try await tunnel.renameWorkspace(workspaceId: workspaceId, label: cleaned)
+                lastSnapshotEtag = nil
                 await loadSnapshot(hostId: hostId, showSpinner: false)
             } catch {
                 closeActiveTunnel()
                 snapshotError = "重命名工作区失败: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func closeWorkspace(workspaceId: String) {
+        guard let hostId = selectedHostId else { return }
+        Task {
+            do {
+                let tunnel = await getOrCreateTunnel(hostId: hostId)
+                try await tunnel.closeWorkspace(workspaceId: workspaceId)
+                lastSnapshotEtag = nil
+                await loadSnapshot(hostId: hostId, showSpinner: false)
+            } catch {
+                closeActiveTunnel()
+                snapshotError = "关闭工作区失败: \(error.localizedDescription)"
             }
         }
     }
@@ -386,9 +477,7 @@ final class AppController: ObservableObject {
                 let createdRef = try await tunnel.createTab(workspaceId: workspaceId, label: label, cwd: cwd)
                 let snap = try await tunnel.snapshot()
                 guard selectedHostId == hostId else { return }
-                snapshot = snap
-                snapshotLoading = false
-                snapshotError = nil
+                applySnapshot(snap, hostId: hostId)
                 if openAfterCreate {
                     let wsPanes = snap.workspaces.first(where: { $0.workspaceId == workspaceId })?.panes ?? []
                     let target = wsPanes.first { $0.paneId == createdRef || (createdRef != nil && $0.tabId == createdRef) }
@@ -417,6 +506,7 @@ final class AppController: ObservableObject {
                     v.pane.title = cleaned
                     paneViewer = v
                 }
+                lastSnapshotEtag = nil
                 await loadSnapshot(hostId: hostId, showSpinner: false)
             } catch {
                 closeActiveTunnel()
@@ -427,12 +517,47 @@ final class AppController: ObservableObject {
         }
     }
 
+    func closeTab(pane: HerdrPane) {
+        guard let hostId = selectedHostId else { return }
+        Task {
+            do {
+                let tunnel = await getOrCreateTunnel(hostId: hostId)
+                try await tunnel.closeTabOrPane(tabId: pane.tabId, paneId: pane.paneId)
+                lastSnapshotEtag = nil
+                await loadSnapshot(hostId: hostId, showSpinner: false)
+            } catch {
+                closeActiveTunnel()
+                snapshotError = "关闭 Tab 失败: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    // MARK: - Pane & Agent Chat Mode
+
+    func isChatCapablePane(_ pane: HerdrPane) -> Bool {
+        AgentChatParser.isChatCapableAgent(pane.agent)
+    }
+
     func openPane(_ pane: HerdrPane) {
         guard let host = selectedHost else { return }
         lastPaneEtag = nil
+        lastChatEtag = nil
         paneIdleStreak = 0
+        lastOpenedPaneId = pane.paneId
+
+        let openInChat = preferChatMode && isChatCapablePane(pane)
+        recordRecent(profile: config, host: host, pane: pane)
+
         screen = .pane
-        paneViewer = PaneViewerState(host: host, pane: pane, historyLines: 200)
+        paneViewer = PaneViewerState(
+            host: host,
+            pane: pane,
+            historyLines: 200,
+            loading: !openInChat,
+            chatMode: openInChat,
+            chatLimit: 24,
+            chatLoading: openInChat
+        )
         startPanePolling(hostId: host.hostId, paneId: pane.paneId)
         refreshPaneWidthStatus(hostId: host.hostId, paneId: pane.paneId)
     }
@@ -441,7 +566,60 @@ final class AppController: ObservableObject {
         stopPanePolling()
         paneViewer = nil
         screen = .workspaces
-        refreshSnapshotNow()
+        if let hostId = selectedHostId {
+            Task { await loadSnapshot(hostId: hostId, showSpinner: false) }
+        }
+    }
+
+    func toggleChatMode() {
+        guard var v = paneViewer else { return }
+        let nextChat = !v.chatMode
+        if nextChat || isChatCapablePane(v.pane) {
+            preferChatMode = nextChat
+            PairingStore.preferChatMode = nextChat
+        }
+        lastPaneEtag = nil
+        lastChatEtag = nil
+        paneIdleStreak = 0
+        v.chatMode = nextChat
+        v.chatLoading = nextChat && v.chatSnapshot == nil
+        v.loading = !nextChat && v.rawText.isEmpty
+        v.error = nil
+        paneViewer = v
+
+        if nextChat {
+            if panePollTask == nil {
+                startPanePolling(hostId: v.host.hostId, paneId: v.pane.paneId)
+            } else {
+                refreshPaneNow()
+            }
+        } else {
+            if v.mode == .live && panePollTask == nil {
+                startPanePolling(hostId: v.host.hostId, paneId: v.pane.paneId)
+            } else {
+                refreshPaneNow()
+            }
+        }
+    }
+
+    func loadMoreChatMessages() {
+        guard var v = paneViewer else { return }
+        let nextLimit: Int
+        if v.chatLimit < 60 {
+            nextLimit = 60
+        } else if v.chatLimit < 120 {
+            nextLimit = 120
+        } else {
+            nextLimit = 200
+        }
+        lastChatEtag = nil
+        v.chatLimit = nextLimit
+        v.chatLoading = true
+        v.error = nil
+        paneViewer = v
+        Task {
+            _ = await fetchAgentChatOnce(hostId: v.host.hostId, paneId: v.pane.paneId, limit: nextLimit)
+        }
     }
 
     func toggleCompactMobile() {
@@ -521,6 +699,7 @@ final class AppController: ObservableObject {
         guard var v = paneViewer else { return }
         lastPaneEtag = nil
         paneIdleStreak = 0
+        v.chatMode = false
         v.mode = (v.mode == .live) ? .history : .live
         v.historyLines = (v.mode == .history) ? max(v.historyLines, 800) : 200
         v.loading = true
@@ -550,8 +729,132 @@ final class AppController: ObservableObject {
     func refreshPaneNow() {
         guard let v = paneViewer else { return }
         lastPaneEtag = nil
+        lastChatEtag = nil
         paneIdleStreak = 0
-        Task { _ = await fetchPaneOnce(hostId: v.host.hostId, paneId: v.pane.paneId, mode: v.mode, lines: v.historyLines) }
+        if v.chatMode {
+            Task { _ = await fetchAgentChatOnce(hostId: v.host.hostId, paneId: v.pane.paneId, limit: v.chatLimit) }
+        } else {
+            Task { _ = await fetchPaneOnce(hostId: v.host.hostId, paneId: v.pane.paneId, mode: v.mode, lines: v.historyLines) }
+        }
+    }
+
+    // MARK: - Radial Quick Switcher (Cross-Environment Jump & Background Preview)
+
+    func refreshProfilePreview(profileId: String, force: Bool = false) {
+        guard let target = profiles.first(where: { $0.id == profileId }), target.isValid else { return }
+        if previewingProfileIds.contains(profileId) { return }
+        if !force {
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let freshest = cachedHostSnapshots.values
+                .filter { $0.profileId == profileId }
+                .map(\.updatedAtMs)
+                .max() ?? 0
+            if freshest > 0 && nowMs - freshest < 20_000 {
+                return
+            }
+        }
+
+        previewingProfileIds.insert(profileId)
+        Task {
+            defer { previewingProfileIds.remove(profileId) }
+            let hosts = await RelayDiscoveryClient.fetchHostsOnce(config: target, timeoutSeconds: 5.0)
+            if !hosts.isEmpty {
+                let onlineIds = Set(hosts.map(\.hostId))
+                cachedHostSnapshots = QuickSwitchStore.pruneOfflineHosts(profileId: profileId, onlineHostIds: onlineIds)
+            }
+            for host in hosts.prefix(3) {
+                let tempTunnel = HerdrTunnelClient(config: target, hostId: host.hostId, enablePing: false)
+                if let snap = try? await tempTunnel.snapshot() {
+                    cachedHostSnapshots = QuickSwitchStore.upsertHostSnapshot(
+                        profileId: profileId,
+                        hostId: host.hostId,
+                        hostName: host.name,
+                        snapshot: snap
+                    )
+                }
+                await tempTunnel.close()
+            }
+        }
+    }
+
+    func jumpToTab(profileId: String, hostId: String, hostName: String, pane: HerdrPane) {
+        guard let targetProfile = profiles.first(where: { $0.id == profileId }) else { return }
+
+        // Fast path: same profile and same active host
+        if profileId == activeProfileId,
+           hostId == selectedHostId,
+           selectedHost != nil {
+            let freshPane = snapshot?.workspaces.flatMap(\.panes).first(where: { $0.paneId == pane.paneId }) ?? pane
+            openPane(freshPane)
+            return
+        }
+
+        let switchingProfile = (profileId != activeProfileId)
+        stopPanePolling()
+        closeActiveTunnel()
+        lastPaneEtag = nil
+        lastChatEtag = nil
+        lastSnapshotEtag = nil
+        paneIdleStreak = 0
+
+        if switchingProfile {
+            Task { await EndpointResolver.shared.invalidateAll() }
+            stopSnapshotPolling()
+            diagHostClient.stop()
+            discoveryClient.disconnect()
+            let nextStore = ProfileStoreState(profiles: profiles, activeProfileId: targetProfile.id)
+            PairingStore.saveStore(nextStore)
+            activeProfileId = targetProfile.id
+            config = targetProfile
+        }
+
+        let targetHost = RemoteHost(hostId: hostId, name: hostName.isEmpty ? hostId : hostName)
+        selectedHostId = hostId
+        snapshot = cachedHostSnapshots["\(profileId)::\(hostId)"]?.toHerdrSnapshot()
+        snapshotError = nil
+        snapshotLoading = false
+
+        let openInChat = preferChatMode && isChatCapablePane(pane)
+        lastOpenedPaneId = pane.paneId
+        recordRecent(profile: targetProfile, host: targetHost, pane: pane)
+
+        screen = .pane
+        paneViewer = PaneViewerState(
+            host: targetHost,
+            pane: pane,
+            historyLines: 200,
+            loading: !openInChat,
+            chatMode: openInChat,
+            chatLimit: 24,
+            chatLoading: openInChat
+        )
+
+        if switchingProfile && targetProfile.isValid {
+            discoveryClient.connect(config: targetProfile)
+            diagHostClient.configure(config: targetProfile, enabled: remoteDiagEnabled)
+            startSnapshotPolling()
+        }
+
+        startPanePolling(hostId: hostId, paneId: pane.paneId)
+        refreshPaneWidthStatus(hostId: hostId, paneId: pane.paneId)
+        Task { await loadSnapshot(hostId: hostId, showSpinner: false) }
+    }
+
+    private func recordRecent(profile: PairingConfig, host: RemoteHost, pane: HerdrPane) {
+        let entry = RecentTabEntry(
+            profileId: profile.id,
+            profileName: profile.displayProfileName,
+            hostId: host.hostId,
+            hostName: host.name,
+            workspaceId: pane.workspaceId,
+            workspaceLabel: pane.workspaceLabel,
+            paneId: pane.paneId,
+            tabId: pane.tabId,
+            title: pane.displayTitle,
+            agent: pane.agent,
+            lastOpenedMs: Int64(Date().timeIntervalSince1970 * 1000)
+        )
+        recentTabs = QuickSwitchStore.recordRecentTab(entry)
     }
 
     // MARK: - Messaging & Keys
@@ -579,21 +882,33 @@ final class AppController: ObservableObject {
         paneViewer?.sending = true
         paneViewer?.error = nil
         paneViewer?.attachments.removeAll { sentIds.contains($0.id) }
+        if v.chatMode && !finalPayload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            paneViewer?.pendingChatMessage = finalPayload
+            lastChatEtag = nil
+        }
 
         let hostId = v.host.hostId
         let paneId = v.pane.paneId
         let mode = v.mode
         let lines = v.historyLines
+        let inChat = v.chatMode
+        let chatLimit = v.chatLimit
 
         Task {
             do {
                 let tunnel = await getOrCreateTunnel(hostId: hostId)
                 try await tunnel.sendText(paneId: paneId, text: finalPayload, pressEnter: pressEnter)
                 paneIdleStreak = 0
-                try? await Task.sleep(nanoseconds: 150_000_000)
-                _ = await fetchPaneOnce(hostId: hostId, paneId: paneId, mode: mode, lines: lines)
+                if inChat {
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    _ = await fetchAgentChatOnce(hostId: hostId, paneId: paneId, limit: chatLimit)
+                } else {
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    _ = await fetchPaneOnce(hostId: hostId, paneId: paneId, mode: mode, lines: lines)
+                }
             } catch {
                 closeActiveTunnel()
+                paneViewer?.pendingChatMessage = nil
                 paneViewer?.error = error.localizedDescription
             }
             paneViewer?.sending = false
@@ -623,7 +938,7 @@ final class AppController: ObservableObject {
         }
     }
 
-    // MARK: - Image Attachments (Auto-compress + Auto-retry + Tap-to-retry)
+    // MARK: - Image Attachments
 
     func attachImage(_ image: UIImage, name: String = "photo.jpg") {
         guard let v = paneViewer else { return }
@@ -749,7 +1064,6 @@ final class AppController: ObservableObject {
 
     func checkGitHubRelease(silent: Bool) {
         Task {
-            // Use github.com/releases/latest JSON (avoids api.github.com 60/hr shared-IP 403 rate limit)
             guard let url = URL(string: "https://github.com/nomanker/termbridge-relay/releases/latest") else { return }
             var req = URLRequest(url: url)
             req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -792,6 +1106,14 @@ final class AppController: ObservableObject {
         discovery = disc
 
         let herdr = disc.hosts.filter(\.isHerdrTunnel)
+        if disc.connectionState == .connected {
+            let onlineIds = Set(herdr.map(\.hostId))
+            cachedHostSnapshots = QuickSwitchStore.pruneOfflineHosts(
+                profileId: activeProfileId,
+                onlineHostIds: onlineIds
+            )
+        }
+
         let stillOnline = prevSelected != nil && herdr.contains { $0.hostId == prevSelected }
 
         let nextSelected: String?
@@ -808,12 +1130,13 @@ final class AppController: ObservableObject {
         if hostChanged {
             closeActiveTunnel()
             selectedHostId = nextSelected
-            snapshot = nil
+            lastSnapshotEtag = nil
+            snapshot = nextSelected.flatMap { cachedHostSnapshots["\(activeProfileId)::\($0)"]?.toHerdrSnapshot() }
             snapshotError = nil
         }
 
         if let hostId = nextSelected, (hostChanged || prevSnap == nil) {
-            Task { await loadSnapshot(hostId: hostId, showSpinner: prevSnap == nil) }
+            Task { await loadSnapshot(hostId: hostId, showSpinner: prevSnap == nil && snapshot == nil) }
         }
     }
 
@@ -842,9 +1165,15 @@ final class AppController: ObservableObject {
         paneIdleStreak = 0
         panePollTask = Task { [weak self] in
             while !Task.isCancelled {
-                guard let self else { break }
-                let lines = self.paneViewer?.historyLines ?? 200
-                let changed = await self.fetchPaneOnce(hostId: hostId, paneId: paneId, mode: .live, lines: lines)
+                guard let self, let v = self.paneViewer, v.pane.paneId == paneId else { break }
+                let changed: Bool
+                if v.chatMode {
+                    changed = await self.fetchAgentChatOnce(hostId: hostId, paneId: paneId, limit: v.chatLimit)
+                } else if v.mode == .live {
+                    changed = await self.fetchPaneOnce(hostId: hostId, paneId: paneId, mode: .live, lines: v.historyLines)
+                } else {
+                    break
+                }
                 if changed {
                     self.paneIdleStreak = 0
                 } else {
@@ -852,13 +1181,13 @@ final class AppController: ObservableObject {
                 }
                 let delayNs: UInt64
                 if self.paneIdleStreak == 0 {
-                    delayNs = 650_000_000
+                    delayNs = v.chatMode ? 850_000_000 : 650_000_000
                 } else if self.paneIdleStreak < 5 {
-                    delayNs = 1_100_000_000
+                    delayNs = v.chatMode ? 1_400_000_000 : 1_100_000_000
                 } else if self.paneIdleStreak < 12 {
-                    delayNs = 2_000_000_000
+                    delayNs = 2_200_000_000
                 } else {
-                    delayNs = 3_000_000_000
+                    delayNs = 3_200_000_000
                 }
                 try? await Task.sleep(nanoseconds: delayNs)
             }
@@ -868,6 +1197,24 @@ final class AppController: ObservableObject {
     private func stopPanePolling() {
         panePollTask?.cancel()
         panePollTask = nil
+    }
+
+    private func applySnapshot(_ snap: HerdrSnapshot, hostId: String) {
+        snapshot = snap
+        snapshotLoading = false
+        snapshotError = nil
+        let hostName = discovery.hosts.first(where: { $0.hostId == hostId })?.name ?? hostId
+        cachedHostSnapshots = QuickSwitchStore.upsertHostSnapshot(
+            profileId: activeProfileId,
+            hostId: hostId,
+            hostName: hostName,
+            snapshot: snap
+        )
+        if var v = paneViewer,
+           let fresh = snap.workspaces.flatMap(\.panes).first(where: { $0.paneId == v.pane.paneId }) {
+            v.pane = fresh
+            paneViewer = v
+        }
     }
 
     private func loadSnapshot(hostId: String, showSpinner: Bool) async {
@@ -886,14 +1233,7 @@ final class AppController: ObservableObject {
                 return
             }
             guard let snap = smart.snapshot, selectedHostId == hostId else { return }
-            snapshot = snap
-            snapshotLoading = false
-            snapshotError = nil
-            if var v = paneViewer,
-               let fresh = snap.workspaces.flatMap(\.panes).first(where: { $0.paneId == v.pane.paneId }) {
-                v.pane = fresh
-                paneViewer = v
-            }
+            applySnapshot(snap, hostId: hostId)
         } catch {
             closeActiveTunnel()
             guard selectedHostId == hostId else { return }
@@ -903,11 +1243,77 @@ final class AppController: ObservableObject {
     }
 
     @discardableResult
+    private func fetchAgentChatOnce(hostId: String, paneId: String, limit: Int) async -> Bool {
+        do {
+            let tunnel = await getOrCreateTunnel(hostId: hostId)
+            let smart = try await tunnel.readAgentChatSmart(paneId: paneId, limit: limit, ifNoneMatch: lastChatEtag)
+            if let etag = smart.etag { lastChatEtag = etag }
+            if smart.notModified {
+                if paneViewer?.chatLoading == true {
+                    paneViewer?.chatLoading = false
+                    paneViewer?.error = nil
+                }
+                return false
+            }
+            guard let chatSnap = smart.snapshot,
+                  var current = paneViewer,
+                  current.pane.paneId == paneId,
+                  current.chatMode else {
+                return false
+            }
+
+            // Reconcile optimistic pending user message against last 4 turns
+            if let pending = current.pendingChatMessage?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty {
+                let matched = chatSnap.messages.suffix(4).contains { msg in
+                    guard msg.role.lowercased() == "user" else { return false }
+                    return msg.blocks.contains { blk in
+                        if case .text(let t) = blk {
+                            let tt = t.trimmingCharacters(in: .whitespacesAndNewlines)
+                            return tt.contains(pending) || pending.contains(tt)
+                        }
+                        return false
+                    }
+                }
+                if matched {
+                    current.pendingChatMessage = nil
+                }
+            }
+
+            // Detect Mac file paths mentioned in the last 10 chat messages
+            let recentText = chatSnap.messages.suffix(10)
+                .flatMap(\.blocks)
+                .compactMap { blk -> String? in
+                    if case .text(let t) = blk { return t }
+                    return nil
+                }
+                .joined(separator: "\n")
+            let detected = FilePathDetector.detect(recentText)
+            if !detected.isEmpty {
+                current.detectedFiles = detected
+            }
+
+            current.chatSnapshot = chatSnap
+            current.chatLoading = false
+            current.error = nil
+            paneViewer = current
+            return true
+        } catch {
+            let raw = error.localizedDescription
+            let friendly = raw.lowercased().contains("unsupported tunnel target")
+                ? "Mac 端版本较旧，请先将 Mac 版更新至 v0.10.8+"
+                : raw
+            closeActiveTunnel()
+            guard paneViewer?.pane.paneId == paneId else { return false }
+            paneViewer?.chatLoading = false
+            paneViewer?.error = friendly
+            return false
+        }
+    }
+
+    @discardableResult
     private func fetchPaneOnce(hostId: String, paneId: String, mode: PaneReadMode, lines: Int) async -> Bool {
         do {
             let tunnel = await getOrCreateTunnel(hostId: hostId)
-            // Keep full ANSI colors in live mode; gzip compresses ANSI codes to ~+0.5 KB
-            // and unchanged screens still hit 51-byte ETag not_modified.
             let stripAnsi = (mode == .history)
             let smart: SmartPaneReadResult
             if mode == .live {
@@ -950,6 +1356,7 @@ final class AppController: ObservableObject {
             let cleaned = AnsiParser.trimTrailingBlankLines(result.text)
             guard var current = paneViewer,
                   current.pane.paneId == paneId,
+                  !current.chatMode,
                   current.mode == mode else { return false }
 
             if cleaned == current.rawText && result.revision == current.revision && !current.loading {

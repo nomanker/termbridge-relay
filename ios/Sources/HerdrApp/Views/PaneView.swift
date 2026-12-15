@@ -66,10 +66,27 @@ struct PaneView: View {
                         .background(HerdrColors.accent.opacity(0.12))
                 }
 
-                terminalViewport(viewer)
+                if viewer.chatMode {
+                    AgentChatView(
+                        viewer: viewer,
+                        onSwitchToTerminal: { controller.toggleChatMode() },
+                        onLoadMore: { controller.loadMoreChatMessages() },
+                        onClickFile: { remotePath in
+                            showFilesSheet = true
+                            controller.downloadRemoteFile(remotePath)
+                        },
+                        onClickUrl: { url in
+                            controller.openUrl(url)
+                        }
+                    )
+                } else {
+                    terminalViewport(viewer)
+                }
 
                 Divider().background(HerdrColors.border)
-                quickKeyBar
+                if !viewer.chatMode {
+                    quickKeyBar
+                }
                 if !viewer.attachments.isEmpty {
                     attachmentStrip(viewer)
                 }
@@ -106,6 +123,7 @@ struct PaneView: View {
 
     private func topBar(_ viewer: PaneViewerState) -> some View {
         let (statusText, statusColor) = HerdrColors.formatPaneStatus(viewer.pane.status)
+        let badgeCount = mergedFileCount(viewer)
         return HStack(spacing: 4) {
             Button {
                 controller.closePane()
@@ -151,10 +169,10 @@ struct PaneView: View {
             } label: {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: "arrow.down.circle")
-                        .foregroundColor(viewer.detectedFiles.isEmpty ? HerdrColors.textSecondary : HerdrColors.accent)
+                        .foregroundColor(badgeCount == 0 ? HerdrColors.textSecondary : HerdrColors.accent)
                         .padding(6)
-                    if !viewer.detectedFiles.isEmpty {
-                        Text("\(min(viewer.detectedFiles.count, 9))")
+                    if badgeCount > 0 {
+                        Text("\(min(badgeCount, 9))")
                             .font(.system(size: 9, weight: .bold))
                             .foregroundColor(HerdrColors.background)
                             .frame(width: 14, height: 14)
@@ -164,20 +182,22 @@ struct PaneView: View {
                 }
             }
 
-            Button {
-                controller.toggleCompactMobile()
-            } label: {
-                Image(systemName: viewer.compactMobile ? "sparkles" : "terminal")
-                    .foregroundColor(viewer.compactMobile ? HerdrColors.accent : HerdrColors.textSecondary)
-                    .padding(6)
-            }
+            if !viewer.chatMode {
+                Button {
+                    controller.toggleCompactMobile()
+                } label: {
+                    Image(systemName: viewer.compactMobile ? "sparkles" : "terminal")
+                        .foregroundColor(viewer.compactMobile ? HerdrColors.accent : HerdrColors.textSecondary)
+                        .padding(6)
+                }
 
-            Button {
-                controller.togglePaneMode()
-            } label: {
-                Image(systemName: "clock.arrow.circlepath")
-                    .foregroundColor(viewer.mode == .history ? HerdrColors.accent : HerdrColors.textSecondary)
-                    .padding(6)
+                Button {
+                    controller.togglePaneMode()
+                } label: {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .foregroundColor(viewer.mode == .history ? HerdrColors.accent : HerdrColors.textSecondary)
+                        .padding(6)
+                }
             }
 
             Button {
@@ -195,6 +215,18 @@ struct PaneView: View {
 
     private func subToolbar(_ viewer: PaneViewerState) -> some View {
         let modeText: String = {
+            if viewer.chatMode {
+                let prov = viewer.chatSnapshot?.provider.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let label = prov.isEmpty ? "对话" : prov.uppercased()
+                if let snap = viewer.chatSnapshot {
+                    if snap.state == "ready" {
+                        return "\(label) · \(snap.messages.count)/\(snap.total)条"
+                    } else if snap.state == "pending" {
+                        return "\(label) · 新会话"
+                    }
+                }
+                return "\(label) · 同步中"
+            }
             var parts = [
                 viewer.mode == .live ? "● 实时 (\(viewer.historyLines)行)" : "历史 (\(viewer.historyLines)行)",
                 viewer.compactMobile ? "精简" : "原始 \(viewer.pane.cols)×\(viewer.pane.rows)",
@@ -215,27 +247,49 @@ struct PaneView: View {
         return HStack(spacing: 8) {
             Text(modeText)
                 .font(.caption2)
-                .foregroundColor(viewer.mode == .live ? HerdrColors.textSecondary : HerdrColors.accent)
+                .foregroundColor((viewer.chatMode || viewer.mode == .history) ? HerdrColors.accent : HerdrColors.textSecondary)
                 .lineLimit(1)
             Spacer()
+
             Button {
-                controller.toggleMobileWidth(targetCols: idealMobileCols)
+                controller.toggleChatMode()
             } label: {
-                Text(widthPillText)
-                    .font(.system(size: 10.5, weight: viewer.mobileWidthActive ? .semibold : .medium))
-                    .foregroundColor(viewer.mobileWidthActive ? HerdrColors.accent : HerdrColors.textSecondary)
+                Text(viewer.chatMode ? "对话 ✓" : "对话")
+                    .font(.system(size: 10.5, weight: viewer.chatMode ? .semibold : .medium))
+                    .foregroundColor(viewer.chatMode ? HerdrColors.accent : HerdrColors.textSecondary)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 2.5)
-                    .background(viewer.mobileWidthActive ? HerdrColors.accent.opacity(0.18) : HerdrColors.surface)
+                    .background(viewer.chatMode ? HerdrColors.accent.opacity(0.18) : HerdrColors.surface)
                     .overlay(
                         Capsule().stroke(
-                            viewer.mobileWidthActive ? HerdrColors.accent.opacity(0.65) : HerdrColors.border,
+                            viewer.chatMode ? HerdrColors.accent.opacity(0.65) : HerdrColors.border,
                             lineWidth: 1
                         )
                     )
                     .clipShape(Capsule())
             }
-            .disabled(viewer.mobileWidthUpdating)
+
+            if !viewer.chatMode {
+                Button {
+                    controller.toggleMobileWidth(targetCols: idealMobileCols)
+                } label: {
+                    Text(widthPillText)
+                        .font(.system(size: 10.5, weight: viewer.mobileWidthActive ? .semibold : .medium))
+                        .foregroundColor(viewer.mobileWidthActive ? HerdrColors.accent : HerdrColors.textSecondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
+                        .background(viewer.mobileWidthActive ? HerdrColors.accent.opacity(0.18) : HerdrColors.surface)
+                        .overlay(
+                            Capsule().stroke(
+                                viewer.mobileWidthActive ? HerdrColors.accent.opacity(0.65) : HerdrColors.border,
+                                lineWidth: 1
+                            )
+                        )
+                        .clipShape(Capsule())
+                }
+                .disabled(viewer.mobileWidthUpdating)
+            }
+
             Button("A-") { controller.adjustFontSize(-1) }
                 .font(.caption.weight(.medium))
                 .foregroundColor(HerdrColors.textSecondary)
@@ -327,18 +381,35 @@ struct PaneView: View {
                             controller.downloadRemoteFile(remotePath)
                             return .handled
                         }
+                        let abs = url.absoluteString
+                        if DevUrlPolicy.isHttpUrl(abs) {
+                            controller.openUrl(abs)
+                            return .handled
+                        }
                         return .systemAction
                     })
                     .onChange(of: viewer.revision) { _, _ in
-                        if !hasInitialScrolled {
-                            hasInitialScrolled = true
-                            proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+                        if !hasInitialScrolled && !viewer.rawText.isEmpty {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                                proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+                                hasInitialScrolled = true
+                            }
+                        }
+                    }
+                    .onChange(of: viewer.rawText.count) { _, newCount in
+                        if !hasInitialScrolled && newCount > 0 {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                                proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+                                hasInitialScrolled = true
+                            }
                         }
                     }
                     .onAppear {
                         if !viewer.rawText.isEmpty && !hasInitialScrolled {
-                            hasInitialScrolled = true
-                            proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                                proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+                                hasInitialScrolled = true
+                            }
                         }
                     }
                 }
@@ -521,6 +592,12 @@ struct PaneView: View {
         .background(HerdrColors.surface)
     }
 
+    private func mergedFileCount(_ viewer: PaneViewerState) -> Int {
+        let detectedSet = Set(viewer.detectedFiles.map(\.remotePath))
+        let extra = viewer.downloads.keys.filter { !detectedSet.contains($0) }.count
+        return viewer.detectedFiles.count + extra
+    }
+
     private func pasteFromClipboard() {
         let pb = UIPasteboard.general
         if let image = pb.image {
@@ -548,11 +625,24 @@ private struct RemoteFilesSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var customPath = ""
 
+    private func mergedFiles(_ viewer: PaneViewerState) -> [DetectedFile] {
+        let detectedSet = Set(viewer.detectedFiles.map(\.remotePath))
+        let extras: [DetectedFile] = viewer.downloads.keys
+            .filter { !detectedSet.contains($0) }
+            .sorted()
+            .map { path in
+                let name = (path as NSString).lastPathComponent
+                let dir = (path as NSString).deletingLastPathComponent
+                return DetectedFile(remotePath: path, fileName: name.isEmpty ? path : name, shortDir: dir)
+            }
+        return extras + viewer.detectedFiles
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("自动识别当前窗口中出现的 Mac 文件路径，下载后可通过系统分享保存到「文件」或直接预览（私密凭据文件受保护禁止下载）。")
+                    Text("自动识别当前窗口或对话中出现的 Mac 文件路径，下载后可通过系统分享保存到「文件」或直接预览（私密凭据文件受保护禁止下载）。")
                         .font(.caption)
                         .foregroundColor(HerdrColors.textSecondary)
 
@@ -579,13 +669,14 @@ private struct RemoteFilesSheet: View {
                             downloadStatusView(st)
                         }
 
-                        if viewer.detectedFiles.isEmpty {
+                        let allFiles = mergedFiles(viewer)
+                        if allFiles.isEmpty {
                             Text("当前窗口输出中暂未检测到文件路径，可在上方手动输入路径下载。")
                                 .font(.footnote)
                                 .foregroundColor(HerdrColors.textSecondary)
                                 .padding(.vertical, 12)
                         } else {
-                            ForEach(viewer.detectedFiles) { file in
+                            ForEach(allFiles) { file in
                                 let st = viewer.downloads[file.remotePath]
                                 VStack(alignment: .leading, spacing: 8) {
                                     HStack {

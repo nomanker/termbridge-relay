@@ -127,6 +127,7 @@ private val QUICK_KEYS = listOf(
 @Composable
 fun PaneScreen(
     viewer: PaneViewerState,
+    configId: String,
     onBack: () -> Unit,
     onToggleChatMode: () -> Unit,
     onLoadMoreChat: () -> Unit,
@@ -142,6 +143,7 @@ fun PaneScreen(
     onRemoveAttachment: (String) -> Unit,
     onRetryAttachment: (String) -> Unit,
     onDownloadFile: (String) -> Unit,
+    onOpenFiles: () -> Unit,
     onRenameTab: (String) -> Unit,
     onSendMessage: (String, Boolean) -> Unit,
     onSendKey: (String) -> Unit,
@@ -174,7 +176,9 @@ fun PaneScreen(
     val currentUrlClick by rememberUpdatedState<(String) -> Unit> { url ->
         runCatching {
             context.startActivity(
-                Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (dev.termbridge.herdr.browser.DevUrlPolicy.normalize(url) != null) {
+                    dev.termbridge.herdr.browser.DevBrowserActivity.createIntent(context, configId, viewer.host.hostId, viewer.host.name, url)
+                } else Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             )
         }.onFailure {
             Toast.makeText(context, "无法打开链接: $url", Toast.LENGTH_SHORT).show()
@@ -324,6 +328,14 @@ fun PaneScreen(
                 )
             }
 
+            // Remote filesystem browser button (opens directly at current pane's cwd)
+            IconButton(onClick = onOpenFiles) {
+                Icon(
+                    imageVector = Icons.Default.FolderOpen,
+                    contentDescription = "浏览电脑文件",
+                    tint = HerdrColors.Amber,
+                )
+            }
             // Remote file downloads button
             IconButton(onClick = { showFilesSheet = true }) {
                 Box {

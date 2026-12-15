@@ -26,7 +26,9 @@ import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import dev.termbridge.herdr.data.PairingConfig
 import dev.termbridge.herdr.data.PairingStore
+import dev.termbridge.herdr.fs.FileBrowserActivity
 import dev.termbridge.herdr.ui.AppController
+import dev.termbridge.herdr.ui.H264DesktopActivity
 import dev.termbridge.herdr.ui.PairingScreen
 import dev.termbridge.herdr.ui.PaneScreen
 import dev.termbridge.herdr.ui.RadialQuickSwitcherOverlay
@@ -137,19 +139,46 @@ class MainActivity : ComponentActivity() {
                         onSelectHost = { controller.selectHost(it) },
                         onRefresh = { controller.refreshSnapshotNow() },
                         onOpenSettings = { controller.openPairingScreen() },
-                        onOpenDesktop = {
+                        onOpenFiles = {
                             val host = uiState.selectedHost
                             if (host != null) {
+                                val cwds = ArrayList(
+                                    uiState.snapshot?.workspaces
+                                        ?.flatMap { it.panes }
+                                        ?.mapNotNull { it.cwd?.trim()?.takeIf(String::isNotEmpty) }
+                                        ?.distinct()
+                                        .orEmpty()
+                                )
                                 startActivity(
-                                    RemoteDesktopActivity.createIntent(
+                                    FileBrowserActivity.createIntent(
                                         this@MainActivity,
                                         uiState.config.id,
                                         host.hostId,
                                         host.name,
+                                        initialPath = "~",
+                                        workspaceCwds = cwds,
                                     )
                                 )
                             }
                         },
+                        onOpenDevPreview = {
+                            uiState.selectedHost?.let { host ->
+                                startActivity(dev.termbridge.herdr.browser.DevBrowserActivity.createIntent(this@MainActivity, uiState.config.id, host.hostId, host.name))
+                            }
+                        },
+                            onOpenDesktop = {
+                                val host = uiState.selectedHost
+                                if (host != null) {
+                                    startActivity(
+                                        H264DesktopActivity.createIntent(
+                                            this@MainActivity,
+                                            uiState.config.id,
+                                            host.hostId,
+                                            host.name,
+                                        )
+                                    )
+                                }
+                            },
                         onOpenPane = { controller.openPane(it) },
                         onCreateWorkspace = { label, cwd -> controller.createWorkspace(label, cwd) },
                         onRenameWorkspace = { id, label -> controller.renameWorkspace(id, label) },
@@ -175,6 +204,7 @@ class MainActivity : ComponentActivity() {
                             key(uiState.activeProfileId, viewer.host.hostId, viewer.pane.paneId) {
                                 PaneScreen(
                                     viewer = viewer,
+                                    configId = uiState.config.id,
                                     onBack = { controller.closePane() },
                                     onToggleChatMode = { controller.toggleChatMode() },
                                     onLoadMoreChat = { controller.loadMoreChatMessages() },
@@ -194,6 +224,26 @@ class MainActivity : ComponentActivity() {
                                     onRemoveAttachment = { id -> controller.removeAttachment(id) },
                                     onRetryAttachment = { id -> controller.retryAttachment(id) },
                                     onDownloadFile = { path -> controller.downloadRemoteFile(this@MainActivity, path) },
+                                    onOpenFiles = {
+                                        val cwds = ArrayList(
+                                            uiState.snapshot?.workspaces
+                                                ?.flatMap { it.panes }
+                                                ?.mapNotNull { it.cwd?.trim()?.takeIf(String::isNotEmpty) }
+                                                ?.distinct()
+                                                .orEmpty()
+                                        )
+                                        val startPath = viewer.pane.cwd?.trim()?.takeIf { it.isNotEmpty() } ?: "~"
+                                        startActivity(
+                                            FileBrowserActivity.createIntent(
+                                                this@MainActivity,
+                                                uiState.config.id,
+                                                viewer.host.hostId,
+                                                viewer.host.name,
+                                                initialPath = startPath,
+                                                workspaceCwds = cwds,
+                                            )
+                                        )
+                                    },
                                     onRenameTab = { newName -> controller.renameTab(viewer.pane, newName) },
                                     onSendMessage = { text, enter -> controller.sendComposerMessage(text, enter) },
                                     onSendKey = { key -> controller.sendKeys(key) },

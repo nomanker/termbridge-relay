@@ -28,6 +28,8 @@
     <string>TermBridge Herdr 需要访问相册以选择图片发送给远端 Agent。</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>TermBridge Herdr 需要访问网络以连接中继服务器或局域网主机。</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>TermBridge Herdr 在您授权电脑开发预览页面的语音输入时需要使用麦克风。</string>
     <key>UIApplicationSceneManifest</key>
     <dict>
         <key>UIApplicationSupportsMultipleScenes</key>

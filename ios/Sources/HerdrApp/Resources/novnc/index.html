@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>TermBridge Remote Desktop</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #0d1117;
+      touch-action: none;
+      -webkit-user-select: none;
+      user-select: none;
+    }
+    #viewport {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #0d1117;
+      touch-action: none;
+    }
+    #screen {
+      position: absolute;
+      left: 0;
+      top: 0;
+      transform-origin: 0 0;
+      will-change: transform;
+      background: transparent;
+      pointer-events: none;
+    }
+    #screen > div {
+      background: transparent !important;
+      overflow: hidden !important;
+    }
+    #screen canvas {
+      display: block;
+      outline: none;
+      touch-action: none;
+    }
+    #touch {
+      position: absolute;
+      inset: 0;
+      z-index: 2;
+      touch-action: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="viewport">
+    <div id="screen"></div>
+    <div id="touch"></div>
+  </div>
+  <script type="module" src="./vnc.js"></script>
+</body>
+</html>

@@ -8,8 +8,8 @@ settings:
     SWIFT_VERSION: "5.9"
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
     TARGETED_DEVICE_FAMILY: "1,2"
-    MARKETING_VERSION: "0.10.7"
-    CURRENT_PROJECT_VERSION: "9"
+    MARKETING_VERSION: "0.11.2"
+    CURRENT_PROJECT_VERSION: "46"
     CODE_SIGN_STYLE: Automatic
     SWIFT_STRICT_CONCURRENCY: minimal
     GENERATE_INFOPLIST_FILE: NO
@@ -22,6 +22,10 @@ targets:
       - path: Sources/HerdrApp
         excludes:
           - Info.plist
+          - Resources/novnc
+      - path: Sources/HerdrApp/Resources/novnc
+        type: folder
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.termbridge.herdr.ios

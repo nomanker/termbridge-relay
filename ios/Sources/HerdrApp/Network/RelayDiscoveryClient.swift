@@ -272,4 +272,91 @@ final class RelayDiscoveryClient: ObservableObject {
             }
         }
     }
+
+    /// One-shot host list query for non-disruptive background profile preview in Radial Quick Switcher.
+    static func fetchHostsOnce(config: PairingConfig, timeoutSeconds: Double = 5.0) async -> [RemoteHost] {
+        guard config.isValid else { return [] }
+        guard let resolvedUrl = try? await EndpointResolver.shared.resolve(config: config),
+              let req = try? PinnedWebSocketFactory.makeRequest(config: config, resolvedUrl: resolvedUrl) else {
+            return []
+        }
+
+        let delegate = PinnedSessionDelegate(expectedPin: config.normalizedPin)
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.waitsForConnectivity = false
+        let urlSession = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+        let wsTask = urlSession.webSocketTask(with: req)
+        wsTask.maximumMessageSize = 4 * 1024 * 1024
+        wsTask.resume()
+
+        defer {
+            wsTask.cancel(with: .normalClosure, reason: nil)
+            urlSession.invalidateAndCancel()
+        }
+
+        let instanceId = UUID().uuidString
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+
+        let receiveTask = Task<[RemoteHost], Never> {
+            while !Task.isCancelled && Date() < deadline {
+                guard let msg = try? await wsTask.receive(),
+                      case .data(let data) = msg,
+                      let decoded = try? Frame.decode(data),
+                      case .control(let map) = decoded,
+                      let type = map["t"]?.stringValue else {
+                    break
+                }
+                switch type {
+                case "auth_challenge":
+                    let nonce = map["nonce"]?.stringValue ?? ""
+                    let required = map["required"]?.boolValue ?? true
+                    if required && !nonce.isEmpty {
+                        let mac = Auth.hmacSha256Hex(
+                            secret: config.secret.trimmingCharacters(in: .whitespacesAndNewlines),
+                            nonce: nonce
+                        )
+                        try? await wsTask.send(.data(Frame.encodeControl([
+                            "t": .string("auth_response"),
+                            "mac": .string(mac),
+                        ])))
+                    }
+                    try? await wsTask.send(.data(Frame.encodeControl([
+                        "t": .string("hello"),
+                        "role": .string("client"),
+                        "hostId": .string(""),
+                        "name": .string("iOS QuickSwitch"),
+                        "wantsHosts": .bool(true),
+                        "wantsTopology": .bool(false),
+                        "clientInstanceId": .string(instanceId),
+                    ])))
+                case "host_list_result":
+                    let rawHosts = map["hosts"]?.arrayValue ?? []
+                    var parsed: [RemoteHost] = []
+                    for item in rawHosts {
+                        guard let m = item.mapValue,
+                              let id = m["hostId"]?.stringValue, !id.isEmpty,
+                              id.hasPrefix("herdr-") else { continue }
+                        let name = m["name"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 } ?? id
+                        parsed.append(RemoteHost(hostId: id, name: name))
+                    }
+                    parsed.sort { $0.name.lowercased() < $1.name.lowercased() }
+                    return parsed
+                case "error":
+                    return []
+                default:
+                    continue
+                }
+            }
+            return []
+        }
+
+        let timeoutTask = Task {
+            try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+            wsTask.cancel(with: .normalClosure, reason: nil)
+            receiveTask.cancel()
+        }
+        let hosts = await receiveTask.value
+        timeoutTask.cancel()
+        return hosts
+    }
 }

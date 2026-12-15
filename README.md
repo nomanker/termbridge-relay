@@ -167,3 +167,13 @@ sudo systemctl status termbridge-relay
 MIX_ENV=prod mix release
 PORT=7400 TB_TENANT_MODE=managed TB_ADMIN_TOKEN=... _build/prod/rel/termbridge_relay/bin/termbridge_relay start
 ```
+
+### Android 电脑开发预览
+
+在手机会话里点击 `http://localhost:8765`、`http://127.0.0.1:3000` 等开发链接，会打开当前电脑的内置预览。也可以从工作区顶部的「电脑开发预览」入口手动输入地址。电脑与手机只需连接同一中转配置，无需同一局域网；开发服务仍可只监听电脑的 loopback。
+
+Android 与电脑 Host 都需更新到包含此功能的版本。现有中转服务器无需更改或开放开发端口。预览固定使用进入时的配置与电脑，不随其他界面的主机切换而改变。公网网页仍在系统浏览器打开。
+
+预览支持 HTTP、HTTPS（保留证书校验）、WebSocket / HMR，并保留 localhost 安全来源。麦克风访问需要确认网页来源与 Android 录音授权；网页语音识别 API 的支持仍取决于 Android WebView，不能用麦克风授权替代浏览器语音识别能力。
+
+实现使用独立 `:devbrowser` 进程的 WebView SOCKS5 代理，仅将 loopback 请求转发至 Host 的 `dev:<port>` / `dev6:<port>` 二进制流。公网子资源直接联网，Host 拒绝任意远程地址及无效端口，每个预览最多 16 个 TCP 隧道；关闭预览释放连接。主进程的终端和远程桌面不使用这个代理。

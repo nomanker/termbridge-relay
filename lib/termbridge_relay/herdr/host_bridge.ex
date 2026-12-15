@@ -13,7 +13,9 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
   require Logger
 
   alias TermbridgeRelay.AgentChat.Stream, as: AgentChatStream
+  alias TermbridgeRelay.Herdr.DesktopStream
   alias TermbridgeRelay.Herdr.DownloadStream
+  alias TermbridgeRelay.Herdr.FsStream
   alias TermbridgeRelay.Herdr.PaneWidthStream
   alias TermbridgeRelay.Herdr.SmartRpcStream
   alias TermbridgeRelay.Herdr.UnixStream
@@ -218,6 +220,9 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
       {:ok, {:stream_open, stream_id, "vnc"}} ->
         open_vnc_stream(client_id, stream_id, state)
 
+      {:ok, {:stream_open, stream_id, "desktop"}} ->
+        open_desktop_stream(client_id, stream_id, state)
+
       {:ok, {:stream_open, stream_id, "herdr-client"}} ->
         open_unix_stream(client_id, stream_id, state.herdr_client_socket, state)
 
@@ -226,6 +231,15 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
 
       {:ok, {:stream_open, stream_id, "download"}} ->
         open_download_stream(client_id, stream_id, state)
+
+      {:ok, {:stream_open, stream_id, "fs"}} ->
+        open_fs_stream(client_id, stream_id, state)
+
+      {:ok, {:stream_open, stream_id, "dev:" <> port}} ->
+        open_dev_stream(client_id, stream_id, port, {127, 0, 0, 1}, state)
+
+      {:ok, {:stream_open, stream_id, "dev6:" <> port}} ->
+        open_dev_stream(client_id, stream_id, port, {0, 0, 0, 0, 0, 0, 0, 1}, state)
 
       {:ok, {:stream_open, stream_id, other}} ->
         send_stream_error(state, client_id, stream_id, "unsupported tunnel target: #{other}")
@@ -380,6 +394,67 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
     }
   end
 
+  # Dev previews expose only loopback TCP, never arbitrary destinations. The relay
+  # transports the existing opaque stream frames; no public HTTP port is opened.
+  defp open_dev_stream(client_id, stream_id, raw_port, address, state) do
+    key = {client_id, stream_id}
+    state = close_stream(state, key)
+
+    with true <- String.match?(raw_port, ~r/^[0-9]{1,5}$/),
+         {port, ""} when port in 1..65_535 <- Integer.parse(raw_port),
+         true <- map_size(state.streams) < 128 do
+      opts = [:binary, active: false, nodelay: true, exit_on_close: false]
+      opts = if tuple_size(address) == 8, do: [:inet6 | opts], else: opts
+
+      case connect_dev_loopback(address, port, opts) do
+        {:ok, socket} ->
+          {:ok, worker} = UnixStream.start_link(socket: socket, owner: self(), stream_key: key)
+          :ok = :gen_tcp.controlling_process(socket, worker)
+          UnixStream.activate(worker)
+          ref = Process.monitor(worker)
+          ack = Frame.encode_envelope(client_id, Frame.encode_stream_open_ok(stream_id))
+          RelayClient.send_binary(state.relay_pid, ack)
+
+          %{
+            state
+            | streams: Map.put(state.streams, key, worker),
+              monitors: Map.put(state.monitors, ref, key)
+          }
+
+        {:error, reason} ->
+          send_stream_error(
+            state,
+            client_id,
+            stream_id,
+            "电脑开发服务 localhost:#{port} 连接失败: #{inspect(reason)}"
+          )
+
+          state
+      end
+    else
+      _ ->
+        send_stream_error(
+          state,
+          client_id,
+          stream_id,
+          "invalid dev port or too many open streams"
+        )
+
+        state
+    end
+  end
+
+  defp connect_dev_loopback(address, port, opts) do
+    case :gen_tcp.connect(address, port, opts, 4_000) do
+      {:error, :econnrefused} when address == {127, 0, 0, 1} ->
+        # Node/Vite may resolve "localhost" to IPv6 and listen only on ::1.
+        :gen_tcp.connect({0, 0, 0, 0, 0, 0, 0, 1}, port, [:inet6 | opts], 4_000)
+
+      result ->
+        result
+    end
+  end
+
   defp open_vnc_stream(client_id, stream_id, state) do
     key = {client_id, stream_id}
     state = close_stream(state, key)
@@ -429,6 +504,32 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
     end
   end
 
+  defp open_desktop_stream(client_id, stream_id, state) do
+    key = {client_id, stream_id}
+    state = close_stream(state, key)
+
+    case DesktopStream.start(owner: self(), stream_key: key) do
+      {:ok, worker_pid} ->
+        ref = Process.monitor(worker_pid)
+        ack = Frame.encode_envelope(client_id, Frame.encode_stream_open_ok(stream_id))
+        RelayClient.send_binary(state.relay_pid, ack)
+
+        %{
+          state
+          | streams: Map.put(state.streams, key, worker_pid),
+            monitors: Map.put(state.monitors, ref, key)
+        }
+
+      {:error, :helper_not_found} ->
+        send_stream_error(state, client_id, stream_id, "desktop h264 helper unavailable on this host")
+        state
+
+      {:error, reason} ->
+        send_stream_error(state, client_id, stream_id, "desktop stream start failed: #{inspect(reason)}")
+        state
+    end
+  end
+
   defp open_upload_stream(client_id, stream_id, state) do
     key = {client_id, stream_id}
     state = close_stream(state, key)
@@ -453,6 +554,24 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
 
     {:ok, worker_pid} =
       DownloadStream.start_link(owner: self(), stream_key: key)
+
+    ref = Process.monitor(worker_pid)
+    ack = Frame.encode_envelope(client_id, Frame.encode_stream_open_ok(stream_id))
+    RelayClient.send_binary(state.relay_pid, ack)
+
+    %{
+      state
+      | streams: Map.put(state.streams, key, worker_pid),
+        monitors: Map.put(state.monitors, ref, key)
+    }
+  end
+
+  defp open_fs_stream(client_id, stream_id, state) do
+    key = {client_id, stream_id}
+    state = close_stream(state, key)
+
+    {:ok, worker_pid} =
+      FsStream.start_link(owner: self(), stream_key: key)
 
     ref = Process.monitor(worker_pid)
     ack = Frame.encode_envelope(client_id, Frame.encode_stream_open_ok(stream_id))

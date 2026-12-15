@@ -291,6 +291,15 @@ struct MenuBarView: View {
                                 .controlSize(.small)
                                 .disabled(runtime.uploadingClipboardImage)
                                 .help("将剪贴板图片上传并插入 \(host.name) 的当前 Pane（全局快捷键 ⌥⌘V）")
+
+                                Button {
+                                    runtime.openRemoteDesktop(host: host)
+                                } label: {
+                                    Image(systemName: "display")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .help("打开 \(host.name) 的实时硬件 H.264 远程桌面")
                             }
                             Button("用 Herdr 打开") {
                                 runtime.openRemoteHerdr(host: host)

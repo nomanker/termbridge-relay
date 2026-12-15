@@ -18,6 +18,12 @@ struct SmartPaneReadResult {
     let read: PaneReadResult?
 }
 
+struct SmartAgentChatResult {
+    let notModified: Bool
+    let etag: String?
+    let snapshot: AgentChatSnapshot?
+}
+
 struct PaneWidthStatus {
     let cols: Int
     let desktopCols: Int
@@ -291,6 +297,86 @@ actor HerdrTunnelClient {
         if let root = try JSONSerialization.jsonObject(with: d) as? [String: Any] {
             try HerdrParser.checkOk(root)
         }
+    }
+
+    func closeWorkspace(workspaceId: String) async throws {
+        let d = try await callHerdr(method: "workspace.close", params: [
+            "workspace_id": workspaceId,
+        ])
+        if let root = try JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            try HerdrParser.checkOk(root)
+        }
+    }
+
+    func closeTabOrPane(tabId: String?, paneId: String) async throws {
+        let d: Data
+        if let tabId, !tabId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            d = try await callHerdr(method: "tab.close", params: [
+                "tab_id": tabId,
+            ])
+        } else {
+            d = try await callHerdr(method: "pane.close", params: [
+                "pane_id": paneId,
+            ])
+        }
+        if let root = try JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            try HerdrParser.checkOk(root)
+        }
+    }
+
+    func readAgentChatSmart(
+        paneId: String,
+        limit: Int = 24,
+        ifNoneMatch: String? = nil
+    ) async throws -> SmartAgentChatResult {
+        try await awaitReady()
+        guard let ws = wsTask, !closed else { throw TunnelError.closed("隧道已断开") }
+
+        var reqObj: [String: Any] = [
+            "pane_id": paneId,
+            "limit": limit,
+            "gzip": true,
+        ]
+        if let etag = ifNoneMatch, !etag.isEmpty {
+            reqObj["if_none_match"] = etag
+        }
+        var reqData = try JSONSerialization.data(withJSONObject: reqObj)
+        reqData.append(0x0A)
+
+        let streamId = allocateStreamId()
+        pendingSmartRpcs[streamId] = PendingSmartRpc()
+        defer { pendingSmartRpcs.removeValue(forKey: streamId) }
+
+        try await ws.send(.data(Frame.encodeStreamOpen(streamId: streamId, target: "agent-chat")))
+        try await waitForSmartOpen(streamId: streamId)
+        try await ws.send(.data(Frame.encodeStreamData(streamId: streamId, data: reqData)))
+        try await ws.send(.data(Frame.encodeStreamHalfClose(streamId: streamId)))
+
+        let raw = try await waitForSmartRaw(streamId: streamId)
+        let nl = raw.firstIndex(of: 0x0A)
+        let headerSlice = nl.map { raw[..<$0] } ?? raw[...]
+        guard let header = try JSONSerialization.jsonObject(with: Data(headerSlice)) as? [String: Any] else {
+            throw TunnelError.remote("无效的 agent-chat 响应头")
+        }
+        if let err = header["error"] as? String, !err.isEmpty {
+            throw TunnelError.remote(err)
+        }
+        let etag = (header["etag"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        if (header["not_modified"] as? Bool) == true {
+            return SmartAgentChatResult(notModified: true, etag: etag, snapshot: nil)
+        }
+        let bodyData: Data
+        if let nl, raw.index(after: nl) < raw.endIndex {
+            bodyData = Data(raw[raw.index(after: nl)...])
+        } else {
+            bodyData = Data()
+        }
+        let decoded = ((header["gzip"] as? Bool) == true) ? try GzipDecoder.gunzip(bodyData) : bodyData
+        return SmartAgentChatResult(
+            notModified: false,
+            etag: etag,
+            snapshot: try AgentChatParser.parse(jsonData: decoded)
+        )
     }
 
     // MARK: - Upload & Download Streams
