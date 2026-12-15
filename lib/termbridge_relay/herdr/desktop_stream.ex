@@ -12,7 +12,7 @@ defmodule TermbridgeRelay.Herdr.DesktopStream do
   require Logger
 
   @chunk_size 65_536
-  @max_upstream_packet_bytes 2 * 1024 * 1024
+  @max_upstream_packet_bytes 4 * 1024 * 1024
 
   def start(opts) do
     GenServer.start(__MODULE__, opts)

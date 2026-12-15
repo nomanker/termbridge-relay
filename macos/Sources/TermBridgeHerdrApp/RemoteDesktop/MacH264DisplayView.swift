@@ -212,6 +212,7 @@ final class MacH264DisplayView: NSView, NSTextInputClient {
     var onReleaseAll: (() -> Void)?
     var onMarkedTextChanged: ((String?) -> Void)?
     var onZoomChanged: ((CGFloat) -> Void)?
+    var onBeforeRemotePaste: (() -> Void)?
 
     var videoWidth: CGFloat = 1280 {
         didSet {
@@ -794,6 +795,11 @@ final class MacH264DisplayView: NSView, NSTextInputClient {
             if chars == "q" || chars == "m" || chars == "h" {
                 return super.performKeyEquivalent(with: event)
             }
+        }
+
+        // Flush local clipboard to remote right BEFORE Cmd+V lands on remote Mac
+        if mods.contains(.command) && event.keyCode == 9 {
+            onBeforeRemotePaste?()
         }
 
         if inputMode == .remote && remoteSupportsKeyEvents {

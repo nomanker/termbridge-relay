@@ -297,6 +297,7 @@ struct MacDesktopHello {
     let preset: String
     let accessibility: Bool
     let keyEvents: Bool
+    let clipboard: Bool
 }
 
 struct MacDesktopStats {
@@ -325,11 +326,16 @@ enum MacDesktopProtocol {
     static let msgKeyframe: UInt8 = 0x02
     static let msgDelta: UInt8 = 0x03
     static let msgStatus: UInt8 = 0x04
+    static let msgClipboard: UInt8 = 0x05
 
     static let cmdConfig: UInt8 = 0x10
     static let cmdRequestKeyframe: UInt8 = 0x11
     static let cmdMouse: UInt8 = 0x12
     static let cmdKey: UInt8 = 0x13
+    static let cmdClipboard: UInt8 = 0x14
+
+    static let clipboardKindText: UInt8 = 1
+    static let clipboardKindImage: UInt8 = 2
 
     static func encodePacket(type: UInt8, payload: Data = Data()) -> Data {
         let bodyLen = UInt32(1 + payload.count)
@@ -341,15 +347,36 @@ enum MacDesktopProtocol {
         return out
     }
 
-    static func encodeConfig(preset: String, maxWidth: Int, fps: Int, bitrateKbps: Int) -> Data {
-        let obj: [String: Any] = [
+    static func encodeConfig(
+        preset: String,
+        maxWidth: Int,
+        fps: Int,
+        bitrateKbps: Int,
+        clipboardSync: Bool? = nil
+    ) -> Data {
+        var obj: [String: Any] = [
             "preset": preset,
             "maxWidth": maxWidth,
             "fps": fps,
             "bitrateKbps": bitrateKbps,
         ]
+        if let clipboardSync {
+            obj["clipboardSync"] = clipboardSync
+        }
         let payload = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
         return encodePacket(type: cmdConfig, payload: payload)
+    }
+
+    static func encodeClipboardSyncToggle(_ enabled: Bool) -> Data {
+        let payload = (try? JSONSerialization.data(withJSONObject: ["clipboardSync": enabled])) ?? Data()
+        return encodePacket(type: cmdConfig, payload: payload)
+    }
+
+    static func encodeClipboard(kind: UInt8, data: Data) -> Data {
+        var payload = Data(capacity: 1 + data.count)
+        payload.append(kind)
+        payload.append(data)
+        return encodePacket(type: cmdClipboard, payload: payload)
     }
 
     static func encodeRequestKeyframe() -> Data {
@@ -530,10 +557,12 @@ final class MacRelayDesktopClient {
     private let initialResolvedURL: String?
     private let hostID: String
     private let initialPreset: (preset: String, maxWidth: Int, fps: Int, bitrateKbps: Int)
+    private let initialClipboardSync: Bool
 
     private let onHello: (MacDesktopHello) -> Void
     private let onFrame: (_ isKey: Bool, _ tsMs: UInt64, _ annexB: Data) -> Void
     private let onStats: (MacDesktopStats) -> Void
+    private let onClipboard: (_ kind: UInt8, _ data: Data) -> Void
     private let onPermissionRequired: (_ message: String, _ accessibility: Bool) -> Void
     private let onError: (String) -> Void
     private let onClose: (String) -> Void
@@ -559,9 +588,11 @@ final class MacRelayDesktopClient {
         resolvedRelayURL: String?,
         hostID: String,
         initialPreset: (preset: String, maxWidth: Int, fps: Int, bitrateKbps: Int),
+        initialClipboardSync: Bool = true,
         onHello: @escaping (MacDesktopHello) -> Void,
         onFrame: @escaping (_ isKey: Bool, _ tsMs: UInt64, _ annexB: Data) -> Void,
         onStats: @escaping (MacDesktopStats) -> Void,
+        onClipboard: @escaping (_ kind: UInt8, _ data: Data) -> Void = { _, _ in },
         onPermissionRequired: @escaping (_ message: String, _ accessibility: Bool) -> Void,
         onError: @escaping (String) -> Void,
         onClose: @escaping (String) -> Void
@@ -570,9 +601,11 @@ final class MacRelayDesktopClient {
         self.initialResolvedURL = resolvedRelayURL
         self.hostID = hostID
         self.initialPreset = initialPreset
+        self.initialClipboardSync = initialClipboardSync
         self.onHello = onHello
         self.onFrame = onFrame
         self.onStats = onStats
+        self.onClipboard = onClipboard
         self.onPermissionRequired = onPermissionRequired
         self.onError = onError
         self.onClose = onClose
@@ -610,8 +643,23 @@ final class MacRelayDesktopClient {
         onClose(reason)
     }
 
-    func sendConfig(preset: String, maxWidth: Int, fps: Int, bitrateKbps: Int) {
-        sendPacket(MacDesktopProtocol.encodeConfig(preset: preset, maxWidth: maxWidth, fps: fps, bitrateKbps: bitrateKbps))
+    func sendConfig(preset: String, maxWidth: Int, fps: Int, bitrateKbps: Int, clipboardSync: Bool? = nil) {
+        sendPacket(MacDesktopProtocol.encodeConfig(
+            preset: preset,
+            maxWidth: maxWidth,
+            fps: fps,
+            bitrateKbps: bitrateKbps,
+            clipboardSync: clipboardSync
+        ))
+    }
+
+    func sendClipboardSyncEnabled(_ enabled: Bool) {
+        sendPacket(MacDesktopProtocol.encodeClipboardSyncToggle(enabled))
+    }
+
+    func sendClipboard(kind: UInt8, data: Data) {
+        guard !data.isEmpty else { return }
+        sendPacket(MacDesktopProtocol.encodeClipboard(kind: kind, data: data))
     }
 
     func sendRequestKeyframe() {
@@ -848,7 +896,8 @@ final class MacRelayDesktopClient {
                 preset: initialPreset.preset,
                 maxWidth: initialPreset.maxWidth,
                 fps: initialPreset.fps,
-                bitrateKbps: initialPreset.bitrateKbps
+                bitrateKbps: initialPreset.bitrateKbps,
+                clipboardSync: initialClipboardSync
             )
 
         case MacRelayFrame.typeStreamData:
@@ -921,9 +970,18 @@ final class MacRelayDesktopClient {
                         bitrateKbps: (j["bitrateKbps"] as? NSNumber)?.intValue ?? 1000,
                         preset: (j["preset"] as? String) ?? "hd",
                         accessibility: (j["accessibility"] as? Bool) ?? true,
-                        keyEvents: (j["keyEvents"] as? Bool) ?? false
+                        keyEvents: (j["keyEvents"] as? Bool) ?? false,
+                        clipboard: (j["clipboard"] as? Bool) ?? false
                     )
                     onHello(hello)
+                }
+
+            case MacDesktopProtocol.msgClipboard:
+                guard payload.count >= 2 else { continue }
+                let kind = payload[payload.startIndex]
+                let body = Data(payload.dropFirst())
+                if !body.isEmpty {
+                    onClipboard(kind, body)
                 }
 
             case MacDesktopProtocol.msgKeyframe, MacDesktopProtocol.msgDelta:
