@@ -85,6 +85,14 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <!-- Note: Do NOT add NSAllowsLocalNetworking alongside NSAllowsArbitraryLoads;
+       Apple ATS ignores NSAllowsArbitraryLoads whenever NSAllowsLocalNetworking is present,
+       which breaks self-signed wss://<ip> relays even with SHA-256 tlsPin verification. -->
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoads</key>
+    <true/>
+  </dict>
   <key>NSAppleEventsUsageDescription</key>
   <string>TermBridge Herdr 需要自动化权限以在您选择的终端中打开远程 Herdr 会话。</string>
 </dict>

@@ -438,8 +438,14 @@ enum MacDesktopProtocol {
 
 // MARK: - TLS Leaf SHA-256 Pinning Delegate
 
-private final class MacPinnedSessionDelegate: NSObject, URLSessionDelegate {
+private final class MacPinnedSessionDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate {
     private let expectedPin: String
+    private let lock = NSLock()
+    private var _lastTrustFailure: String?
+
+    var lastTrustFailure: String? {
+        lock.withLock { _lastTrustFailure }
+    }
 
     init(expectedPin: String) {
         self.expectedPin = expectedPin.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -448,6 +454,22 @@ private final class MacPinnedSessionDelegate: NSObject, URLSessionDelegate {
     func urlSession(
         _ session: URLSession,
         didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        handleChallenge(challenge, completionHandler: completionHandler)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        handleChallenge(challenge, completionHandler: completionHandler)
+    }
+
+    private func handleChallenge(
+        _ challenge: URLAuthenticationChallenge,
         completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
         guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
@@ -461,6 +483,7 @@ private final class MacPinnedSessionDelegate: NSObject, URLSessionDelegate {
         }
         guard let chain = SecTrustCopyCertificateChain(serverTrust) as? [SecCertificate],
               let leaf = chain.first else {
+            lock.withLock { _lastTrustFailure = "无法读取服务端 TLS 证书链" }
             completionHandler(.cancelAuthenticationChallenge, nil)
             return
         }
@@ -468,8 +491,10 @@ private final class MacPinnedSessionDelegate: NSObject, URLSessionDelegate {
         let digest = SHA256.hash(data: der)
         let actualPin = digest.map { String(format: "%02x", $0) }.joined()
         if actualPin == expectedPin {
+            lock.withLock { _lastTrustFailure = nil }
             completionHandler(.useCredential, URLCredential(trust: serverTrust))
         } else {
+            lock.withLock { _lastTrustFailure = "TLS 证书指纹不匹配，请检查设置中的 TLS Pin" }
             completionHandler(.cancelAuthenticationChallenge, nil)
         }
     }
@@ -496,6 +521,7 @@ final class MacRelayDesktopClient {
     private let maxPacketBytes = 4 * 1024 * 1024
 
     private var session: URLSession?
+    private var sessionDelegate: MacPinnedSessionDelegate?
     private var wsTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
@@ -545,6 +571,7 @@ final class MacRelayDesktopClient {
             let res = (wsTask, session, receiveTask, pingTask, true)
             wsTask = nil
             session = nil
+            sessionDelegate = nil
             receiveTask = nil
             pingTask = nil
             return res
@@ -679,6 +706,7 @@ final class MacRelayDesktopClient {
             let aborted: Bool = lock.withLock {
                 if closed { return true }
                 session = urlSession
+                sessionDelegate = delegate
                 wsTask = ws
                 return false
             }
@@ -719,7 +747,19 @@ final class MacRelayDesktopClient {
                 }
             } catch {
                 if !isClosed() {
-                    failAndClose("连接断开: \(error.localizedDescription)")
+                    let trustReason = lock.withLock { sessionDelegate?.lastTrustFailure }
+                    if let trustReason {
+                        failAndClose(trustReason)
+                    } else {
+                        let nsErr = error as NSError
+                        if nsErr.domain == NSURLErrorDomain,
+                           (nsErr.code == NSURLErrorSecureConnectionFailed || nsErr.code == NSURLErrorServerCertificateUntrusted),
+                           config.normalizedPin.isEmpty {
+                            failAndClose("SSL 连接失败：\(error.localizedDescription)（若使用自签名证书，请在设置中填写 TLS Pin）")
+                        } else {
+                            failAndClose("连接断开: \(error.localizedDescription)")
+                        }
+                    }
                 }
                 return
             }

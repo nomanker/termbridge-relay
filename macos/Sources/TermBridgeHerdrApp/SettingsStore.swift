@@ -92,7 +92,13 @@ struct RelayConfig: Identifiable, Equatable, Codable {
     }
 
     var normalizedPin: String {
-        tlsPin.replacingOccurrences(of: "[^a-fA-F0-9]", with: "", options: .regularExpression).lowercased()
+        var raw = tlsPin.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if raw.hasPrefix("sha256:") {
+            raw = String(raw.dropFirst("sha256:".count))
+        } else if raw.hasPrefix("sha-256:") {
+            raw = String(raw.dropFirst("sha-256:".count))
+        }
+        return raw.replacingOccurrences(of: "[^a-f0-9]", with: "", options: .regularExpression)
     }
 
     var effectiveRelayTemplate: String {
