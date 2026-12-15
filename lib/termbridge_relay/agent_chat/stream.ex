@@ -149,12 +149,14 @@ defmodule TermbridgeRelay.AgentChat.Stream do
         }
 
       adapter when is_atom(adapter) and not is_nil(adapter) ->
-        case adapter.locate(pane_ctx, herdr_socket) do
+        provider = apply(adapter, :provider, [])
+
+        case apply(adapter, :locate, [pane_ctx, herdr_socket]) do
           :pending ->
             %{
               "ok" => true,
               "supported" => true,
-              "provider" => adapter.provider(),
+              "provider" => provider,
               "state" => "pending",
               "agent_status" => agent_status,
               "reason" => nil,
@@ -167,7 +169,7 @@ defmodule TermbridgeRelay.AgentChat.Stream do
             %{
               "ok" => true,
               "supported" => true,
-              "provider" => adapter.provider(),
+              "provider" => provider,
               "state" => "unavailable",
               "agent_status" => agent_status,
               "reason" => reason,
@@ -179,7 +181,7 @@ defmodule TermbridgeRelay.AgentChat.Stream do
           {:ok, %{session_id: session_id, path: path}} ->
             case read_tail_lines(path) do
               {:ok, lines} ->
-                case adapter.decode(lines, session_id) do
+                case apply(adapter, :decode, [lines, session_id]) do
                   {:ok, all_msgs} ->
                     total = length(all_msgs)
 
@@ -191,7 +193,7 @@ defmodule TermbridgeRelay.AgentChat.Stream do
                     %{
                       "ok" => true,
                       "supported" => true,
-                      "provider" => adapter.provider(),
+                      "provider" => provider,
                       "state" => "ready",
                       "agent_status" => agent_status,
                       "reason" => nil,
@@ -204,7 +206,7 @@ defmodule TermbridgeRelay.AgentChat.Stream do
                     %{
                       "ok" => true,
                       "supported" => true,
-                      "provider" => adapter.provider(),
+                      "provider" => provider,
                       "state" => "unavailable",
                       "agent_status" => agent_status,
                       "reason" => reason,
@@ -218,7 +220,7 @@ defmodule TermbridgeRelay.AgentChat.Stream do
                 %{
                   "ok" => true,
                   "supported" => true,
-                  "provider" => adapter.provider(),
+                  "provider" => provider,
                   "state" => "unavailable",
                   "agent_status" => agent_status,
                   "reason" => reason,
