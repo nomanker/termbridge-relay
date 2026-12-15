@@ -148,7 +148,7 @@ defmodule TermbridgeRelay.AgentChat.Stream do
           "total" => 0
         }
 
-      adapter ->
+      adapter when is_atom(adapter) and not is_nil(adapter) ->
         case adapter.locate(pane_ctx, herdr_socket) do
           :pending ->
             %{
