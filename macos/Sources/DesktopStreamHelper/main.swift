@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import CoreGraphics
 import CoreMedia
 import CoreVideo
@@ -285,12 +286,77 @@ private final class H264Encoder {
 
 private final class InputInjector {
     private let queue = DispatchQueue(label: "termbridge.desktop.input")
+    private let eventSource = CGEventSource(stateID: .hidSystemState)
     private var displayBounds: CGRect = CGDisplayBounds(CGMainDisplayID())
     private var leftDown = false
     private var rightDown = false
+    private var heldModifiers = Set<CGKeyCode>()
+    private var heldKeys = Set<CGKeyCode>()
 
     func updateDisplayBounds(_ rect: CGRect) {
         queue.async { self.displayBounds = rect }
+    }
+
+    func releaseAllSync() {
+        queue.sync {
+            self.releaseAllLocked()
+        }
+    }
+
+    private func modifierFlags(combining mask: UInt32 = 0) -> CGEventFlags {
+        var raw: UInt64 = 0
+        let hasLCmd = heldModifiers.contains(55)
+        let hasRCmd = heldModifiers.contains(54)
+        if hasLCmd || hasRCmd || (mask & 1) != 0 {
+            raw |= CGEventFlags.maskCommand.rawValue
+            if hasLCmd || (!hasRCmd && (mask & 1) != 0) { raw |= 0x00000008 } // NX_DEVICELCMDKEYMASK
+            if hasRCmd { raw |= 0x00000010 } // NX_DEVICERCMDKEYMASK
+        }
+        let hasLShift = heldModifiers.contains(56)
+        let hasRShift = heldModifiers.contains(60)
+        if hasLShift || hasRShift || (mask & 2) != 0 {
+            raw |= CGEventFlags.maskShift.rawValue
+            if hasLShift || (!hasRShift && (mask & 2) != 0) { raw |= 0x00000002 } // NX_DEVICELSHIFTKEYMASK
+            if hasRShift { raw |= 0x00000004 } // NX_DEVICERSHIFTKEYMASK
+        }
+        let hasLOpt = heldModifiers.contains(58)
+        let hasROpt = heldModifiers.contains(61)
+        if hasLOpt || hasROpt || (mask & 4) != 0 {
+            raw |= CGEventFlags.maskAlternate.rawValue
+            if hasLOpt || (!hasROpt && (mask & 4) != 0) { raw |= 0x00000020 } // NX_DEVICELALTKEYMASK
+            if hasROpt { raw |= 0x00000040 } // NX_DEVICERALTKEYMASK
+        }
+        let hasLCtrl = heldModifiers.contains(59)
+        let hasRCtrl = heldModifiers.contains(62)
+        if hasLCtrl || hasRCtrl || (mask & 8) != 0 {
+            raw |= CGEventFlags.maskControl.rawValue
+            if hasLCtrl || (!hasRCtrl && (mask & 8) != 0) { raw |= 0x00000001 } // NX_DEVICELCTLKEYMASK
+            if hasRCtrl { raw |= 0x00002000 } // NX_DEVICERCTLKEYMASK
+        }
+        if heldModifiers.contains(57) || (mask & 16) != 0 {
+            raw |= CGEventFlags.maskAlphaShift.rawValue
+        }
+        return CGEventFlags(rawValue: raw)
+    }
+
+    private func releaseAllLocked() {
+        for code in heldKeys {
+            if let up = CGEvent(keyboardEventSource: eventSource, virtualKey: code, keyDown: false) {
+                up.flags = []
+                up.post(tap: .cghidEventTap)
+            }
+        }
+        heldKeys.removeAll()
+
+        let modsToRelease = heldModifiers
+        heldModifiers.removeAll()
+        for code in modsToRelease {
+            if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: code, keyDown: false) {
+                ev.type = .flagsChanged
+                ev.flags = []
+                ev.post(tap: .cghidEventTap)
+            }
+        }
     }
 
     func handleMousePacket(_ payload: Data) {
@@ -307,27 +373,43 @@ private final class InputInjector {
             let py = bounds.origin.y + max(0.0, min(1.0, yNorm)) * bounds.size.height
             let pt = CGPoint(x: px, y: py)
 
+            let modFlags = self.modifierFlags()
             switch action {
             case 0: // move / drag
                 let type: CGEventType = self.leftDown ? .leftMouseDragged : (self.rightDown ? .rightMouseDragged : .mouseMoved)
                 let btn: CGMouseButton = self.rightDown ? .right : .left
-                CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: btn)?.post(tap: .cghidEventTap)
+                if let ev = CGEvent(mouseEventSource: self.eventSource, mouseType: type, mouseCursorPosition: pt, mouseButton: btn) {
+                    ev.flags = modFlags
+                    ev.post(tap: .cghidEventTap)
+                }
 
             case 1: // left down
                 self.leftDown = true
-                CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+                if let ev = CGEvent(mouseEventSource: self.eventSource, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left) {
+                    ev.flags = modFlags
+                    ev.post(tap: .cghidEventTap)
+                }
 
             case 2: // left up
                 self.leftDown = false
-                CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+                if let ev = CGEvent(mouseEventSource: self.eventSource, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
+                    ev.flags = modFlags
+                    ev.post(tap: .cghidEventTap)
+                }
 
             case 3: // right down
                 self.rightDown = true
-                CGEvent(mouseEventSource: nil, mouseType: .rightMouseDown, mouseCursorPosition: pt, mouseButton: .right)?.post(tap: .cghidEventTap)
+                if let ev = CGEvent(mouseEventSource: self.eventSource, mouseType: .rightMouseDown, mouseCursorPosition: pt, mouseButton: .right) {
+                    ev.flags = modFlags
+                    ev.post(tap: .cghidEventTap)
+                }
 
             case 4: // right up
                 self.rightDown = false
-                CGEvent(mouseEventSource: nil, mouseType: .rightMouseUp, mouseCursorPosition: pt, mouseButton: .right)?.post(tap: .cghidEventTap)
+                if let ev = CGEvent(mouseEventSource: self.eventSource, mouseType: .rightMouseUp, mouseCursorPosition: pt, mouseButton: .right) {
+                    ev.flags = modFlags
+                    ev.post(tap: .cghidEventTap)
+                }
 
             case 5: // scroll
                 CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
@@ -383,14 +465,82 @@ private final class InputInjector {
             } else if kind == "key", let key = obj["key"] as? String {
                 self.injectSpecialKey(key)
             } else if kind == "raw_key", let keyCode = (obj["keyCode"] as? NSNumber)?.uint16Value {
-                var flags: CGEventFlags = []
                 let mask = (obj["flags"] as? NSNumber)?.uint32Value ?? 0
-                if (mask & 1) != 0 { flags.insert(.maskCommand) }
-                if (mask & 2) != 0 { flags.insert(.maskShift) }
-                if (mask & 4) != 0 { flags.insert(.maskAlternate) }
-                if (mask & 8) != 0 { flags.insert(.maskControl) }
+                let flags = self.modifierFlags(combining: mask)
                 self.postKey(code: CGKeyCode(keyCode), flags: flags)
+            } else if kind == "key_event", let keyCode = (obj["keyCode"] as? NSNumber)?.uint16Value {
+                let down = (obj["down"] as? Bool) ?? true
+                let mask = (obj["flags"] as? NSNumber)?.uint32Value ?? 0
+                let isFlag = (obj["isFlag"] as? Bool) ?? false
+                let code = CGKeyCode(keyCode)
+
+                if isFlag {
+                    if down {
+                        self.heldModifiers.insert(code)
+                    } else {
+                        self.heldModifiers.remove(code)
+                    }
+                    // Use exact flags from heldModifiers + client mask (for CapsLock / mixed state).
+                    let flags = self.modifierFlags(combining: down ? mask : 0)
+                    if let ev = CGEvent(keyboardEventSource: self.eventSource, virtualKey: code, keyDown: down) {
+                        ev.type = .flagsChanged
+                        ev.flags = flags
+                        ev.post(tap: .cghidEventTap)
+                    }
+                } else {
+                    if down {
+                        self.heldKeys.insert(code)
+                    } else {
+                        self.heldKeys.remove(code)
+                    }
+                    let flags = self.modifierFlags(combining: mask)
+                    if let ev = CGEvent(keyboardEventSource: self.eventSource, virtualKey: code, keyDown: down) {
+                        ev.flags = flags
+                        ev.post(tap: .cghidEventTap)
+                    }
+                }
+            } else if kind == "release_all" {
+                self.releaseAllLocked()
+            } else if kind == "switch_ime" {
+                self.releaseAllLocked()
+                self.switchToNextInputSource()
             }
+        }
+    }
+
+    private func switchToNextInputSource() {
+        DispatchQueue.main.async {
+            let filter: [CFString: Any] = [
+                kTISPropertyInputSourceCategory: kTISCategoryKeyboardInputSource as Any,
+                kTISPropertyInputSourceIsSelectCapable: kCFBooleanTrue as Any,
+                kTISPropertyInputSourceIsEnabled: kCFBooleanTrue as Any,
+            ]
+            guard let listRef = TISCreateInputSourceList(filter as CFDictionary, false)?.takeRetainedValue(),
+                  let rawSources = listRef as? [TISInputSource] else {
+                return
+            }
+
+            let sources: [TISInputSource] = rawSources.filter { src in
+                guard let typePtr = TISGetInputSourceProperty(src, kTISPropertyInputSourceType) else { return false }
+                let srcType = Unmanaged<CFString>.fromOpaque(typePtr).takeUnretainedValue()
+                return srcType == kTISTypeKeyboardLayout || srcType == kTISTypeKeyboardInputMode
+            }
+            guard sources.count > 1 else { return }
+
+            let current = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
+            let currentID: String? = {
+                guard let ptr = TISGetInputSourceProperty(current, kTISPropertyInputSourceID) else { return nil }
+                return Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
+            }()
+
+            let ids: [String] = sources.map { src in
+                guard let ptr = TISGetInputSourceProperty(src, kTISPropertyInputSourceID) else { return "" }
+                return Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
+            }
+
+            let idx = currentID.flatMap { ids.firstIndex(of: $0) } ?? -1
+            let nextIdx = (idx + 1) % sources.count
+            TISSelectInputSource(sources[nextIdx])
         }
     }
 
@@ -516,6 +666,10 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
         input.handleKeyJson(payload)
     }
 
+    func releaseAllInputs() {
+        input.releaseAllSync()
+    }
+
     private func rebuildStream() async {
         // Check macOS Screen Recording permission first
         if !CGPreflightScreenCaptureAccess() {
@@ -621,6 +775,7 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
                 "bitrateKbps": targetBr,
                 "screenPermission": true,
                 "accessibility": axOk,
+                "keyEvents": true,
             ])
         } catch {
             sendJson(type: MSG_STATUS, dict: [
@@ -724,13 +879,16 @@ controller.startOrReconfigure(preset: "smooth", maxWidth: 1280, fps: 30, bitrate
 DispatchQueue.global(qos: .userInitiated).async {
     while true {
         guard let lenData = readExact(fd: STDIN_FILENO, count: 4) else {
+            controller.releaseAllInputs()
             _exit(0)
         }
         let packetLen = Int(readU32BE(lenData, at: 0))
         if packetLen < 1 || packetLen > 2 * 1024 * 1024 {
+            controller.releaseAllInputs()
             _exit(0)
         }
         guard let body = readExact(fd: STDIN_FILENO, count: packetLen) else {
+            controller.releaseAllInputs()
             _exit(0)
         }
         let msgType = body[0]

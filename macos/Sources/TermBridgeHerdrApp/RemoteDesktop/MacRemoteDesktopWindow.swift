@@ -98,10 +98,16 @@ private final class MacRemoteDesktopWindowController: NSWindowController, NSWind
 
     func shutdown() {
         vm.stop()
+        MacLocalIMEGuard.shared.restoreIfNeeded()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        vm.focusCanvasIfAppropriate()
     }
 
     func windowWillClose(_ notification: Notification) {
         vm.stop()
+        MacLocalIMEGuard.shared.restoreIfNeeded()
         onClosed(hostID)
     }
 }
@@ -114,6 +120,9 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
 
     @Published var presetIndex: Int = 2 // Default HD (1920px) for Mac-to-Mac
     @Published var controlEnabled: Bool = true
+    @Published var inputMode: MacDesktopInputMode = .remote
+    @Published var remoteSupportsKeyEvents: Bool = false
+    @Published var composingText: String? = nil
     @Published var statusColor: Color = .orange
     @Published var statusText: String = "H.264 连接中..."
     @Published var overlayMessage: String? = "正在建立 H.264 硬件实时流..."
@@ -125,6 +134,9 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
     weak var displayView: MacH264DisplayView? {
         didSet {
             displayView?.controlEnabled = controlEnabled
+            displayView?.inputMode = inputMode
+            displayView?.remoteSupportsKeyEvents = remoteSupportsKeyEvents
+            focusCanvasIfAppropriate()
         }
     }
 
@@ -167,6 +179,23 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
         displayView?.controlEnabled = controlEnabled
     }
 
+    func toggleInputMode() {
+        inputMode = (inputMode == .remote) ? .local : .remote
+        displayView?.inputMode = inputMode
+        if inputMode == .remote {
+            composingText = nil
+        }
+        focusCanvasIfAppropriate()
+    }
+
+    func focusCanvasIfAppropriate() {
+        guard !showTextInputBar, let view = displayView, let win = view.window else { return }
+        if win.firstResponder !== view {
+            win.makeFirstResponder(view)
+        }
+        view.updateLocalIMELock()
+    }
+
     func sendMouse(_ action: MacMouseAction, _ nx: Double, _ ny: Double, _ buttons: UInt8, _ sdx: Int, _ sdy: Int) {
         guard controlEnabled else { return }
         client?.sendMouse(action: action, xNorm: nx, yNorm: ny, buttons: buttons, scrollDx: sdx, scrollDy: sdy)
@@ -185,6 +214,20 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
     func sendRawKey(_ keyCode: UInt16, _ flagsMask: UInt32) {
         guard controlEnabled else { return }
         client?.sendRawKey(keyCode: keyCode, flagsMask: flagsMask)
+    }
+
+    func sendKeyEvent(_ keyCode: UInt16, _ down: Bool, _ flagsMask: UInt32, _ isFlag: Bool) {
+        guard controlEnabled else { return }
+        client?.sendKeyEvent(keyCode: keyCode, down: down, flagsMask: flagsMask, isFlag: isFlag)
+    }
+
+    func sendReleaseAll() {
+        client?.sendReleaseAll()
+    }
+
+    func switchRemoteIME() {
+        guard controlEnabled else { return }
+        client?.sendSwitchIME()
     }
 
     func pasteLocalClipboardText() {
@@ -229,6 +272,9 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
                     self.displayView?.videoWidth = CGFloat(max(1, hello.width))
                     self.displayView?.videoHeight = CGFloat(max(1, hello.height))
                     self.accessibilityGranted = hello.accessibility
+                    self.remoteSupportsKeyEvents = hello.keyEvents
+                    self.displayView?.remoteSupportsKeyEvents = hello.keyEvents
+                    self.focusCanvasIfAppropriate()
                     if !self.firstFrameRendered {
                         self.statusText = "H.264 \(hello.width)×\(hello.height) 等待首帧..."
                     }
@@ -298,6 +344,30 @@ private struct MacRemoteDesktopView: View {
             ZStack {
                 MacH264CanvasRepresentable(vm: vm)
                     .background(Color.black)
+
+                if let composing = vm.composingText, !composing.isEmpty {
+                    VStack {
+                        Spacer()
+                        HStack(spacing: 6) {
+                            Image(systemName: "character.textbox")
+                                .font(.caption)
+                                .foregroundColor(.accentColor)
+                            Text(composing)
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundColor(.white)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.black.opacity(0.82))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(Color.white.opacity(0.18), lineWidth: 1)
+                        )
+                        .cornerRadius(8)
+                        .padding(.bottom, 16)
+                    }
+                    .allowsHitTesting(false)
+                }
 
                 if let msg = vm.overlayMessage {
                     VStack(spacing: 12) {
@@ -392,7 +462,22 @@ private struct MacRemoteDesktopView: View {
             .tint(vm.controlEnabled ? .green : .orange)
             .controlSize(.small)
 
+            Button {
+                vm.toggleInputMode()
+            } label: {
+                Label(
+                    vm.inputMode.label,
+                    systemImage: vm.inputMode == .remote ? "globe" : "character.textbox"
+                )
+            }
+            .buttonStyle(.bordered)
+            .tint(vm.inputMode == .remote ? .blue : .purple)
+            .controlSize(.small)
+            .help(vm.inputMode.helpText)
+
             Menu("快捷键") {
+                Button("切换远端输入法") { vm.switchRemoteIME() }
+                Divider()
                 Button("Esc") { vm.sendKey("esc") }
                 Button("⌘ Tab") { vm.sendKey("cmd_tab") }
                 Button("← 切换桌面") { vm.sendKey("space_left") }
@@ -435,6 +520,8 @@ private struct MacH264CanvasRepresentable: NSViewRepresentable {
     func makeNSView(context: Context) -> MacH264DisplayView {
         let view = MacH264DisplayView()
         view.controlEnabled = vm.controlEnabled
+        view.inputMode = vm.inputMode
+        view.remoteSupportsKeyEvents = vm.remoteSupportsKeyEvents
         view.onFirstFrameRendered = { [weak vm] in
             Task { @MainActor in vm?.handleFirstFrameRendered() }
         }
@@ -453,11 +540,22 @@ private struct MacH264CanvasRepresentable: NSViewRepresentable {
         view.onRawKey = { [weak vm] keyCode, mask in
             Task { @MainActor in vm?.sendRawKey(keyCode, mask) }
         }
+        view.onKeyEvent = { [weak vm] keyCode, down, mask, isFlag in
+            Task { @MainActor in vm?.sendKeyEvent(keyCode, down, mask, isFlag) }
+        }
+        view.onReleaseAll = { [weak vm] in
+            Task { @MainActor in vm?.sendReleaseAll() }
+        }
+        view.onMarkedTextChanged = { [weak vm] text in
+            Task { @MainActor in vm?.composingText = text }
+        }
         vm.displayView = view
         return view
     }
 
     func updateNSView(_ nsView: MacH264DisplayView, context: Context) {
         nsView.controlEnabled = vm.controlEnabled
+        nsView.inputMode = vm.inputMode
+        nsView.remoteSupportsKeyEvents = vm.remoteSupportsKeyEvents
     }
 }

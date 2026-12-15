@@ -296,6 +296,7 @@ struct MacDesktopHello {
     let bitrateKbps: Int
     let preset: String
     let accessibility: Bool
+    let keyEvents: Bool
 }
 
 struct MacDesktopStats {
@@ -397,6 +398,28 @@ enum MacDesktopProtocol {
     static func encodeRawKey(keyCode: UInt16, flagsMask: UInt32) -> Data {
         let obj: [String: Any] = ["t": "raw_key", "keyCode": Int(keyCode), "flags": Int(flagsMask)]
         let payload = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
+        return encodePacket(type: cmdKey, payload: payload)
+    }
+
+    static func encodeKeyEvent(keyCode: UInt16, down: Bool, flagsMask: UInt32, isFlag: Bool) -> Data {
+        let obj: [String: Any] = [
+            "t": "key_event",
+            "keyCode": Int(keyCode),
+            "down": down,
+            "flags": Int(flagsMask),
+            "isFlag": isFlag,
+        ]
+        let payload = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
+        return encodePacket(type: cmdKey, payload: payload)
+    }
+
+    static func encodeReleaseAll() -> Data {
+        let payload = (try? JSONSerialization.data(withJSONObject: ["t": "release_all"])) ?? Data()
+        return encodePacket(type: cmdKey, payload: payload)
+    }
+
+    static func encodeSwitchIME() -> Data {
+        let payload = (try? JSONSerialization.data(withJSONObject: ["t": "switch_ime"])) ?? Data()
         return encodePacket(type: cmdKey, payload: payload)
     }
 
@@ -625,6 +648,18 @@ final class MacRelayDesktopClient {
 
     func sendRawKey(keyCode: UInt16, flagsMask: UInt32) {
         sendPacket(MacDesktopProtocol.encodeRawKey(keyCode: keyCode, flagsMask: flagsMask))
+    }
+
+    func sendKeyEvent(keyCode: UInt16, down: Bool, flagsMask: UInt32, isFlag: Bool) {
+        sendPacket(MacDesktopProtocol.encodeKeyEvent(keyCode: keyCode, down: down, flagsMask: flagsMask, isFlag: isFlag))
+    }
+
+    func sendReleaseAll() {
+        sendPacket(MacDesktopProtocol.encodeReleaseAll())
+    }
+
+    func sendSwitchIME() {
+        sendPacket(MacDesktopProtocol.encodeSwitchIME())
     }
 
     private func sendPacket(_ bytes: Data) {
@@ -885,7 +920,8 @@ final class MacRelayDesktopClient {
                         fps: (j["fps"] as? NSNumber)?.intValue ?? 30,
                         bitrateKbps: (j["bitrateKbps"] as? NSNumber)?.intValue ?? 1000,
                         preset: (j["preset"] as? String) ?? "hd",
-                        accessibility: (j["accessibility"] as? Bool) ?? true
+                        accessibility: (j["accessibility"] as? Bool) ?? true,
+                        keyEvents: (j["keyEvents"] as? Bool) ?? false
                     )
                     onHello(hello)
                 }
