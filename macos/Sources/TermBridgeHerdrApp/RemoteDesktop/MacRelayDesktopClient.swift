@@ -450,6 +450,16 @@ enum MacDesktopProtocol {
         return encodePacket(type: cmdKey, payload: payload)
     }
 
+    static func encodeSwitchApp(reverse: Bool) -> Data {
+        let payload = (try? JSONSerialization.data(withJSONObject: ["t": "switch_app", "reverse": reverse])) ?? Data()
+        return encodePacket(type: cmdKey, payload: payload)
+    }
+
+    static func encodeSwitchAppEnd() -> Data {
+        let payload = (try? JSONSerialization.data(withJSONObject: ["t": "switch_app_end"])) ?? Data()
+        return encodePacket(type: cmdKey, payload: payload)
+    }
+
     static func splitAnnexBNALUs(_ data: Data) -> [Data] {
         let bytes = [UInt8](data)
         let count = bytes.count
@@ -708,6 +718,14 @@ final class MacRelayDesktopClient {
 
     func sendSwitchIME() {
         sendPacket(MacDesktopProtocol.encodeSwitchIME())
+    }
+
+    func sendSwitchApp(reverse: Bool) {
+        sendPacket(MacDesktopProtocol.encodeSwitchApp(reverse: reverse))
+    }
+
+    func sendSwitchAppEnd() {
+        sendPacket(MacDesktopProtocol.encodeSwitchAppEnd())
     }
 
     private func sendPacket(_ bytes: Data) {

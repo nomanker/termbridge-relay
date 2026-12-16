@@ -306,7 +306,7 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
     @Published var controlEnabled: Bool = true
     @Published var clipboardSyncEnabled: Bool = true
     @Published var remoteSupportsClipboard: Bool = false
-    @Published var inputMode: MacDesktopInputMode = .remote
+    @Published var inputMode: MacDesktopInputMode = .local
     @Published var remoteSupportsKeyEvents: Bool = false
     @Published var composingText: String? = nil
     @Published var zoomPercent: Int = 100
@@ -475,6 +475,15 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
     func switchRemoteIME() {
         guard controlEnabled else { return }
         client?.sendSwitchIME()
+    }
+
+    func switchRemoteApp(reverse: Bool) {
+        guard controlEnabled else { return }
+        client?.sendSwitchApp(reverse: reverse)
+    }
+
+    func switchRemoteAppEnd() {
+        client?.sendSwitchAppEnd()
     }
 
     func resetZoom() {
@@ -858,6 +867,12 @@ private struct MacH264CanvasRepresentable: NSViewRepresentable {
         }
         view.onSwitchIME = { [weak vm] in
             MainActor.assumeIsolated { vm?.switchRemoteIME() }
+        }
+        view.onSwitchApp = { [weak vm] reverse in
+            MainActor.assumeIsolated { vm?.switchRemoteApp(reverse: reverse) }
+        }
+        view.onSwitchAppEnd = { [weak vm] in
+            MainActor.assumeIsolated { vm?.switchRemoteAppEnd() }
         }
         view.onMarkedTextChanged = { [weak vm] text in
             Task { @MainActor in vm?.composingText = text }

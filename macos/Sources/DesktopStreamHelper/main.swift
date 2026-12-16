@@ -300,6 +300,7 @@ private final class InputInjector {
     private var rightDown = false
     private var heldModifiers = Set<CGKeyCode>()
     private var heldKeys = Set<CGKeyCode>()
+    private let appSwitcher = RemoteAppSwitcher()
     var onRemoteCopyTriggered: (() -> Void)?
 
     func updateDisplayBounds(_ rect: CGRect) {
@@ -516,6 +517,11 @@ private final class InputInjector {
             } else if kind == "switch_ime" {
                 self.releaseAllLocked()
                 self.switchToNextInputSource()
+            } else if kind == "switch_app" {
+                let reverse = (obj["reverse"] as? Bool) ?? false
+                self.appSwitcher.step(reverse: reverse, autoCommit: false)
+            } else if kind == "switch_app_end" {
+                self.appSwitcher.endCycle()
             }
         }
     }
@@ -557,21 +563,20 @@ private final class InputInjector {
     }
 
     private func injectUnicodeString(_ text: String) {
-        let utf16 = Array(text.utf16)
-        // Post in small chunks (16 UTF-16 code units) so macOS apps accept long Chinese/English strings reliably
-        var idx = 0
-        while idx < utf16.count {
-            let end = min(utf16.count, idx + 16)
-            var slice = Array(utf16[idx..<end])
-            if let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true) {
-                down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+        // Post in small Character-safe UTF-16 chunks with clean empty flags so remote
+        // macOS apps accept Chinese/English text regardless of the remote Mac's active IME.
+        for ch in text {
+            var units = Array(String(ch).utf16)
+            if let down = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: true) {
+                down.flags = []
+                down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
                 down.post(tap: .cghidEventTap)
             }
-            if let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
-                up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+            if let up = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: false) {
+                up.flags = []
+                up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
                 up.post(tap: .cghidEventTap)
             }
-            idx = end
         }
     }
 
@@ -613,7 +618,7 @@ private final class InputInjector {
         case "cmd_t": postKey(code: 17, flags: .maskCommand)
         case "cmd_r": postKey(code: 15, flags: .maskCommand)
         case "cmd_l": postKey(code: 37, flags: .maskCommand)
-        case "cmd_tab": postKey(code: 48, flags: .maskCommand)
+        case "cmd_tab": appSwitcher.step(reverse: false, autoCommit: true)
         case "ctrl_c": postKey(code: 8, flags: .maskControl)
         case "ctrl_d": postKey(code: 2, flags: .maskControl)
         case "ctrl_l": postKey(code: 37, flags: .maskControl)
@@ -638,6 +643,122 @@ private final class InputInjector {
         case "zoom_reset": postKey(code: 29, flags: .maskCommand)
         default: break
         }
+    }
+}
+
+// --- Reliable MRU App Switcher (macOS 14+/26 ignores synthetic CGEvent Cmd+Tab) ---
+
+private final class RemoteAppSwitcher {
+    private var mruPids: [pid_t] = []
+    private var cycleSnapshot: [pid_t]?
+    private var cycleIndex: Int = 0
+    private var lastStepAt: TimeInterval = 0
+
+    init() {
+        DispatchQueue.main.async {
+            self.seedInitialOrder()
+            NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                guard let self,
+                      let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      app.activationPolicy == .regular else { return }
+                // Don't scramble MRU order while user is mid-cycle holding Cmd/Alt
+                if self.cycleSnapshot == nil {
+                    self.recordActivation(pid: app.processIdentifier)
+                }
+            }
+        }
+    }
+
+    func step(reverse: Bool, autoCommit: Bool) {
+        DispatchQueue.main.async {
+            let now = CACurrentMediaTime()
+            if now - self.lastStepAt > 2.5 {
+                self.cycleSnapshot = nil
+            }
+            self.lastStepAt = now
+
+            let list: [pid_t]
+            if let existing = self.cycleSnapshot, existing.count >= 2 {
+                list = existing
+                let delta = reverse ? -1 : 1
+                self.cycleIndex = (self.cycleIndex + delta + list.count) % list.count
+            } else {
+                let fresh = self.buildCurrentMRUList()
+                guard fresh.count >= 2 else { return }
+                list = fresh
+                self.cycleSnapshot = fresh
+                self.cycleIndex = reverse ? (fresh.count - 1) : 1
+            }
+
+            let targetPid = list[self.cycleIndex]
+            self.activateApp(pid: targetPid)
+
+            if autoCommit {
+                self.cycleSnapshot = nil
+                self.recordActivation(pid: targetPid)
+            }
+        }
+    }
+
+    func endCycle() {
+        DispatchQueue.main.async {
+            if let snap = self.cycleSnapshot, self.cycleIndex < snap.count {
+                let chosen = snap[self.cycleIndex]
+                self.cycleSnapshot = nil
+                self.recordActivation(pid: chosen)
+            } else {
+                self.cycleSnapshot = nil
+            }
+        }
+    }
+
+    private func seedInitialOrder() {
+        if let front = NSWorkspace.shared.frontmostApplication, front.activationPolicy == .regular {
+            recordActivation(pid: front.processIdentifier)
+        }
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && !app.isTerminated {
+            if !mruPids.contains(app.processIdentifier) {
+                mruPids.append(app.processIdentifier)
+            }
+        }
+    }
+
+    private func recordActivation(pid: pid_t) {
+        mruPids.removeAll { $0 == pid }
+        mruPids.insert(pid, at: 0)
+    }
+
+    private func buildCurrentMRUList() -> [pid_t] {
+        let liveApps = NSWorkspace.shared.runningApplications.filter {
+            $0.activationPolicy == .regular && !$0.isTerminated
+        }
+        let liveSet = Set(liveApps.map { $0.processIdentifier })
+
+        var ordered: [pid_t] = []
+        if let front = NSWorkspace.shared.frontmostApplication,
+           liveSet.contains(front.processIdentifier) {
+            ordered.append(front.processIdentifier)
+        }
+        for pid in mruPids where liveSet.contains(pid) && !ordered.contains(pid) {
+            ordered.append(pid)
+        }
+        for app in liveApps where !ordered.contains(app.processIdentifier) {
+            ordered.append(app.processIdentifier)
+        }
+        mruPids = ordered
+        return ordered
+    }
+
+    private func activateApp(pid: pid_t) {
+        if let app = NSRunningApplication(processIdentifier: pid), app.isHidden {
+            app.unhide()
+        }
+        let axApp = AXUIElementCreateApplication(pid)
+        _ = AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
     }
 }
 

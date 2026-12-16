@@ -18,10 +18,10 @@ enum MacDesktopInputMode: String, CaseIterable {
 
     var helpText: String {
         switch self {
-        case .remote:
-            return "远端输入法模式：聚焦画面时临时切本机为英文 ABC，按 Shift 与按键直通远端 Mac 输入法（离开窗口自动恢复本机输入法）"
         case .local:
-            return "本机输入法模式：直接用本机输入法在画面里打中文并自动上屏到远端 Mac（零延迟选词）"
+            return "本机输入模式（推荐）：直接用本机输入法（豆包/拼音）在画面内打中文和英文并自动上屏到远端 Mac，不抢本机输入法、零延迟选词"
+        case .remote:
+            return "远端原生键码模式：直接透传硬件按键给远端 Mac（适合纯英文 ABC 或游戏/远端快捷键）"
         }
     }
 }
@@ -122,7 +122,8 @@ final class MacRemoteInputTap {
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var tapHeldModifiers = Set<UInt16>()
-    private var emulatingCmdTabViaOption = false
+    private var switchingRemoteAppViaCmd = false
+    private var switchingRemoteAppViaOpt = false
     private var lastImeSwitchAt: TimeInterval = 0
 
     var isTapActive: Bool { eventTap != nil }
@@ -146,7 +147,11 @@ final class MacRemoteInputTap {
 
     func resetTransientState() {
         tapHeldModifiers.removeAll()
-        emulatingCmdTabViaOption = false
+        if switchingRemoteAppViaCmd || switchingRemoteAppViaOpt {
+            switchingRemoteAppViaCmd = false
+            switchingRemoteAppViaOpt = false
+            activeView?.onSwitchAppEnd?()
+        }
     }
 
     private func ensureTapInstalled() {
@@ -250,9 +255,10 @@ final class MacRemoteInputTap {
             return Unmanaged.passUnretained(event)
         }
         guard let view = activeView, view.shouldInterceptKeyboard() else {
-            if emulatingCmdTabViaOption {
-                emulatingCmdTabViaOption = false
-                activeView?.onKeyEvent?(55, false, 0, true)
+            if switchingRemoteAppViaCmd || switchingRemoteAppViaOpt {
+                switchingRemoteAppViaCmd = false
+                switchingRemoteAppViaOpt = false
+                activeView?.onSwitchAppEnd?()
             }
             return Unmanaged.passUnretained(event)
         }
@@ -276,54 +282,58 @@ final class MacRemoteInputTap {
             return Unmanaged.passUnretained(event)
         }
 
-        // Both Cmd+Tab AND Option/Alt+Tab switch apps on the REMOTE Mac (works in both remote & local IME modes!)
+        // Both Cmd+Tab AND Option/Alt+Tab switch apps on the REMOTE Mac via AXUIElement MRU switcher
+        // (macOS 14+/26 ignores synthetic CGEvent Cmd+Tab, so we use explicit switch_app RPC)
         if keyCode == 48 && (type == .keyDown || type == .keyUp) {
             let isDown = (type == .keyDown)
-            // Cmd+Tab (with optional Shift for reverse)
             if hasCmd && !hasCtrl && !hasOpt {
-                let mask: UInt32 = 1 | (hasShift ? 2 : 0)
-                if view.remoteSupportsKeyEvents {
-                    if isDown && !tapHeldModifiers.contains(55) && !tapHeldModifiers.contains(54) {
-                        tapHeldModifiers.insert(55)
-                        view.onKeyEvent?(55, true, 1, true)
-                    }
-                    view.onKeyEvent?(48, isDown, mask, false)
-                } else if isDown {
-                    view.onKeyCode?("cmd_tab")
+                if isDown {
+                    switchingRemoteAppViaCmd = true
+                    view.onSwitchApp?(hasShift)
                 }
                 return nil
             }
-            // Option/Alt+Tab -> emulate remote Cmd+Tab App Switcher HUD
             if hasOpt && !hasCmd && !hasCtrl {
-                let mask: UInt32 = 1 | (hasShift ? 2 : 0)
-                if view.remoteSupportsKeyEvents {
-                    if isDown && !emulatingCmdTabViaOption {
-                        emulatingCmdTabViaOption = true
-                        // Release remote Option if held, press remote Cmd to bring up remote App Switcher
-                        if tapHeldModifiers.remove(58) != nil { view.onKeyEvent?(58, false, 0, true) }
-                        if tapHeldModifiers.remove(61) != nil { view.onKeyEvent?(61, false, 0, true) }
-                        view.onKeyEvent?(55, true, 1, true)
-                    }
-                    view.onKeyEvent?(48, isDown, mask, false)
-                } else if isDown {
-                    view.onKeyCode?("cmd_tab")
+                if isDown {
+                    switchingRemoteAppViaOpt = true
+                    view.onSwitchApp?(hasShift)
                 }
                 return nil
             }
         }
 
-        // If Option was released after emulating Alt+Tab, release remote Cmd to commit the app switch
-        if type == .flagsChanged && emulatingCmdTabViaOption && (keyCode == 58 || keyCode == 61) {
-            if !hasOpt {
-                emulatingCmdTabViaOption = false
-                tapHeldModifiers.remove(58)
-                tapHeldModifiers.remove(61)
-                view.onKeyEvent?(55, false, 0, true)
-                return nil
+        // End remote app-switch cycle when Cmd or Option is released
+        if type == .flagsChanged {
+            if switchingRemoteAppViaCmd && (keyCode == 55 || keyCode == 54) && !hasCmd {
+                switchingRemoteAppViaCmd = false
+                view.onSwitchAppEnd?()
+                if view.inputMode == .local {
+                    return Unmanaged.passUnretained(event)
+                }
+            }
+            if switchingRemoteAppViaOpt && (keyCode == 58 || keyCode == 61) && !hasOpt {
+                switchingRemoteAppViaOpt = false
+                view.onSwitchAppEnd?()
+                if view.inputMode == .local {
+                    return Unmanaged.passUnretained(event)
+                }
             }
         }
 
-        // In Local IME mode, let all other keys flow to AppKit NSTextInputClient normally
+        // Cmd + Space (keyCode 49 + Command) -> forward to remote Mac Spotlight, never local Spotlight
+        if keyCode == 49 && hasCmd && !hasCtrl && !hasOpt && (type == .keyDown || type == .keyUp) {
+            let isDown = (type == .keyDown)
+            if view.remoteSupportsKeyEvents {
+                view.onKeyEvent?(49, isDown, 1 | (hasShift ? 2 : 0), false)
+            } else if isDown {
+                view.onRawKey?(49, 1 | (hasShift ? 2 : 0))
+            }
+            return nil
+        }
+
+        // In Local IME mode (default): let Shift, pinyin, and all normal keys flow untouched
+        // to AppKit NSTextInputClient so local DoubaoIme/Apple Pinyin works with 0ms latency
+        // and ZERO tug-of-war with the local Mac!
         if view.inputMode == .local {
             return Unmanaged.passUnretained(event)
         }
@@ -413,6 +423,8 @@ final class MacH264DisplayView: NSView, NSTextInputClient {
     var onKeyEvent: ((UInt16, Bool, UInt32, Bool) -> Void)?
     var onReleaseAll: (() -> Void)?
     var onSwitchIME: (() -> Void)?
+    var onSwitchApp: ((Bool) -> Void)?
+    var onSwitchAppEnd: (() -> Void)?
     var onMarkedTextChanged: ((String?) -> Void)?
     var onZoomChanged: ((CGFloat) -> Void)?
     var onBeforeRemotePaste: (() -> Void)?
@@ -440,7 +452,7 @@ final class MacH264DisplayView: NSView, NSTextInputClient {
             updateLocalIMELock()
         }
     }
-    var inputMode: MacDesktopInputMode = .remote {
+    var inputMode: MacDesktopInputMode = .local {
         didSet {
             if oldValue != inputMode {
                 releaseRemoteKeys()
@@ -566,14 +578,10 @@ final class MacH264DisplayView: NSView, NSTextInputClient {
             && (window?.isKeyWindow == true)
             && NSApp.isActive
             && !isLocalTextInputFocused()
-        let shouldLockIME = isFocusedAndControlling
-            && inputMode == .remote
         Task { @MainActor in
-            if shouldLockIME {
-                MacLocalIMEGuard.shared.lockToASCII()
-            } else {
-                MacLocalIMEGuard.shared.restoreIfNeeded()
-            }
+            // Never fight third-party macOS IMEs (e.g. DoubaoIme's listenOnly HID tap)
+            // by force-switching the user's local input source back and forth.
+            MacLocalIMEGuard.shared.restoreIfNeeded()
             MacRemoteInputTap.shared.setActiveView(isFocusedAndControlling ? self : nil)
         }
     }
@@ -1005,7 +1013,7 @@ final class MacH264DisplayView: NSView, NSTextInputClient {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        guard controlEnabled, window?.firstResponder === self else {
+        guard controlEnabled, !isLocalTextInputFocused() else {
             return super.performKeyEquivalent(with: event)
         }
         // Let Cmd+Q / Cmd+M / Cmd+H still work locally on the viewer app
@@ -1043,15 +1051,17 @@ final class MacH264DisplayView: NSView, NSTextInputClient {
     override func keyDown(with event: NSEvent) {
         guard controlEnabled else { return }
 
-        // Fallback Option/Alt+Tab -> remote Cmd+Tab when local Accessibility tap isn't enabled
+        // Fallback Option/Alt+Tab -> remote AXUIElement MRU app switch (works even without local Accessibility!)
         let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if event.keyCode == 48 && mods.contains(.option) && !mods.contains(.command) && !mods.contains(.control) {
-            onKeyCode?("cmd_tab")
+            onSwitchApp?(mods.contains(.shift))
             return
         }
 
         if inputMode == .local {
-            let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if mods.contains(.command) && event.keyCode == 9 {
+                onBeforeRemotePaste?()
+            }
             if mods.contains(.command) || mods.contains(.control) {
                 handleLegacyKeyEvent(event)
                 return
@@ -1114,7 +1124,7 @@ final class MacH264DisplayView: NSView, NSTextInputClient {
             default: break
             }
             if event.keyCode == 48 {
-                onKeyCode?("cmd_tab")
+                onSwitchApp?(hasShift)
                 return
             }
         }
