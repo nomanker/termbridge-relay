@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CryptoKit
 import SwiftUI
 
@@ -278,10 +279,11 @@ private final class MacRemoteDesktopWindowController: NSWindowController, NSWind
     func shutdown() {
         vm.stop()
         MacLocalIMEGuard.shared.restoreIfNeeded()
-        MacDockGestureTap.shared.setActiveView(nil)
+        MacRemoteInputTap.shared.setActiveView(nil)
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
+        vm.refreshLocalAccessibilityStatus()
         vm.focusCanvasIfAppropriate()
         vm.syncLocalClipboardNow()
     }
@@ -289,7 +291,7 @@ private final class MacRemoteDesktopWindowController: NSWindowController, NSWind
     func windowWillClose(_ notification: Notification) {
         vm.stop()
         MacLocalIMEGuard.shared.restoreIfNeeded()
-        MacDockGestureTap.shared.setActiveView(nil)
+        MacRemoteInputTap.shared.setActiveView(nil)
         onClosed(hostID)
     }
 }
@@ -313,6 +315,7 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
     @Published var overlayMessage: String? = "正在建立 H.264 硬件实时流..."
     @Published var overlaySpinner: Bool = true
     @Published var accessibilityGranted: Bool = true
+    @Published var localKeyboardCaptureTrusted: Bool = AXIsProcessTrusted()
     @Published var showTextInputBar: Bool = false
     @Published var textDraft: String = ""
 
@@ -332,6 +335,7 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
     }
     private var firstFrameRendered = false
     private var stopped = false
+    private var localAxPollTimer: Timer?
 
     init(config: RelayConfig, resolvedRelayURL: String?, host: OnlineHost) {
         self.config = config
@@ -341,6 +345,8 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
 
     func start() {
         stopped = false
+        refreshLocalAccessibilityStatus()
+        startLocalAxPollingIfNeeded()
         connectClient()
     }
 
@@ -351,9 +357,41 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
 
     func stop() {
         stopped = true
+        localAxPollTimer?.invalidate()
+        localAxPollTimer = nil
         clipboardSync.stop()
         client?.close(reason: "window closed")
         client = nil
+    }
+
+    func refreshLocalAccessibilityStatus() {
+        let trusted = AXIsProcessTrusted()
+        localKeyboardCaptureTrusted = trusted
+        if trusted {
+            localAxPollTimer?.invalidate()
+            localAxPollTimer = nil
+            displayView?.updateLocalIMELock()
+        }
+    }
+
+    func requestLocalKeyboardCapturePermission() {
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(opts)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+        startLocalAxPollingIfNeeded()
+    }
+
+    private func startLocalAxPollingIfNeeded() {
+        guard !AXIsProcessTrusted(), localAxPollTimer == nil else { return }
+        let t = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshLocalAccessibilityStatus()
+            }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        localAxPollTimer = t
     }
 
     func selectPreset(_ idx: Int) {
@@ -696,6 +734,18 @@ private struct MacRemoteDesktopView: View {
                 .help("当前缩放比例（点击还原 100%；按住 Option + 双指滑动可平移画面）")
             }
 
+            if !vm.localKeyboardCaptureTrusted {
+                Button {
+                    vm.requestLocalKeyboardCapturePermission()
+                } label: {
+                    Label("授权键盘接管", systemImage: "lock.open.trianglebadge.exclamationmark")
+                }
+                .buttonStyle(.bordered)
+                .tint(.orange)
+                .controlSize(.small)
+                .help("授予本机辅助功能权限后，窗口内按 Shift / 中英键 / ⌃Space / ⌘Tab / ⌥Tab / 三指手势将直接控制远端，不再误切本机")
+            }
+
             Button(vm.controlEnabled ? "控制中" : "仅观看") {
                 vm.toggleControl()
             }
@@ -792,19 +842,22 @@ private struct MacH264CanvasRepresentable: NSViewRepresentable {
             Task { @MainActor in vm?.sendMouse(action, nx, ny, buttons, dx, dy) }
         }
         view.onKeyCode = { [weak vm] code in
-            Task { @MainActor in vm?.sendKey(code) }
+            MainActor.assumeIsolated { vm?.sendKey(code) }
         }
         view.onText = { [weak vm] text in
-            Task { @MainActor in vm?.sendText(text) }
+            MainActor.assumeIsolated { vm?.sendText(text) }
         }
         view.onRawKey = { [weak vm] keyCode, mask in
-            Task { @MainActor in vm?.sendRawKey(keyCode, mask) }
+            MainActor.assumeIsolated { vm?.sendRawKey(keyCode, mask) }
         }
         view.onKeyEvent = { [weak vm] keyCode, down, mask, isFlag in
-            Task { @MainActor in vm?.sendKeyEvent(keyCode, down, mask, isFlag) }
+            MainActor.assumeIsolated { vm?.sendKeyEvent(keyCode, down, mask, isFlag) }
         }
         view.onReleaseAll = { [weak vm] in
-            Task { @MainActor in vm?.sendReleaseAll() }
+            MainActor.assumeIsolated { vm?.sendReleaseAll() }
+        }
+        view.onSwitchIME = { [weak vm] in
+            MainActor.assumeIsolated { vm?.switchRemoteIME() }
         }
         view.onMarkedTextChanged = { [weak vm] text in
             Task { @MainActor in vm?.composingText = text }
