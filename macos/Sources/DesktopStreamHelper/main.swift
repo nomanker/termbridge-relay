@@ -47,6 +47,29 @@ private let ANNEX_B_START = Data([0x00, 0x00, 0x00, 0x01])
 // --- Binary I/O ---
 
 private let stdoutLock = NSLock()
+private let helperLogLock = NSLock()
+private let helperLogPath = "/tmp/tether-desktop-helper.log"
+
+private func helperLog(_ msg: String) {
+    helperLogLock.lock()
+    defer { helperLogLock.unlock() }
+    let ts = ISO8601DateFormatter().string(from: Date())
+    let line = "[\(ts)] [pid=\(getpid())] \(msg)\n"
+    guard let data = line.data(using: .utf8) else { return }
+    let fm = FileManager.default
+    if let attrs = try? fm.attributesOfItem(atPath: helperLogPath),
+       let size = attrs[.size] as? UInt64,
+       size > 256 * 1024 {
+        try? fm.removeItem(atPath: helperLogPath)
+    }
+    if let fh = FileHandle(forWritingAtPath: helperLogPath) {
+        fh.seekToEndOfFile()
+        fh.write(data)
+        try? fh.close()
+    } else {
+        fm.createFile(atPath: helperLogPath, contents: data)
+    }
+}
 
 @inline(__always)
 private func readExact(fd: Int32, count: Int) -> Data? {
@@ -125,6 +148,7 @@ private func readI16BE(_ data: Data, at offset: Int) -> Int16 {
 // --- Hardware VideoToolbox H.264 Encoder ---
 
 private final class H264Encoder {
+    private let encodeQueue = DispatchQueue(label: "termbridge.desktop.vt.encode", qos: .userInteractive)
     private var session: VTCompressionSession?
     private let width: Int
     private let height: Int
@@ -132,7 +156,8 @@ private final class H264Encoder {
     private let bitrateKbps: Int
     private let onEncoded: (Bool, UInt64, Data) -> Void
     private var forceNextKey = true
-    private let lock = NSLock()
+    private var closed = false
+    private let closedLock = NSLock()
 
     init?(width: Int, height: Int, fps: Int, bitrateKbps: Int, onEncoded: @escaping (Bool, UInt64, Data) -> Void) {
         self.width = width
@@ -178,50 +203,71 @@ private final class H264Encoder {
         VTCompressionSessionPrepareToEncodeFrames(created)
     }
 
+    private func isClosed() -> Bool {
+        closedLock.lock()
+        let v = closed
+        closedLock.unlock()
+        return v
+    }
+
     func requestKeyframe() {
-        lock.lock()
-        forceNextKey = true
-        lock.unlock()
+        encodeQueue.async { [weak self] in
+            guard let self, !self.isClosed() else { return }
+            self.forceNextKey = true
+        }
     }
 
     func encode(pixelBuffer: CVPixelBuffer, pts: CMTime, tsMs: UInt64) {
-        lock.lock()
-        guard let sess = session else {
-            lock.unlock()
-            return
-        }
-        let needKey = forceNextKey
-        forceNextKey = false
-        lock.unlock()
+        if isClosed() { return }
+        encodeQueue.async { [weak self] in
+            guard let self, !self.isClosed(), let sess = self.session else { return }
+            let needKey = self.forceNextKey
+            self.forceNextKey = false
 
-        var frameProps: CFDictionary? = nil
-        if needKey {
-            frameProps = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
-        }
+            var frameProps: CFDictionary? = nil
+            if needKey {
+                frameProps = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
+            }
 
-        let callback = self.onEncoded
-        VTCompressionSessionEncodeFrame(
-            sess,
-            imageBuffer: pixelBuffer,
-            presentationTimeStamp: pts,
-            duration: CMTime.invalid,
-            frameProperties: frameProps,
-            infoFlagsOut: nil
-        ) { status, _, sampleBuffer in
-            guard status == noErr, let sample = sampleBuffer else { return }
-            guard let (isKey, annexB) = Self.extractAnnexB(from: sample), !annexB.isEmpty else { return }
-            callback(isKey, tsMs, annexB)
+            let callback = self.onEncoded
+            VTCompressionSessionEncodeFrame(
+                sess,
+                imageBuffer: pixelBuffer,
+                presentationTimeStamp: pts,
+                duration: CMTime.invalid,
+                frameProperties: frameProps,
+                infoFlagsOut: nil
+            ) { [weak self] status, _, sampleBuffer in
+                guard let self, !self.isClosed() else { return }
+                guard status == noErr, let sample = sampleBuffer else { return }
+                guard let (isKey, annexB) = Self.extractAnnexB(from: sample), !annexB.isEmpty else { return }
+                callback(isKey, tsMs, annexB)
+            }
         }
     }
 
     func close() {
-        lock.lock()
-        let sess = session
-        session = nil
-        lock.unlock()
-        if let s = sess {
-            VTCompressionSessionInvalidate(s)
+        closedLock.lock()
+        if closed {
+            closedLock.unlock()
+            return
         }
+        closed = true
+        closedLock.unlock()
+
+        encodeQueue.sync {
+            if let s = self.session {
+                // Drain in-flight async frames before invalidating so vtencoder-callback-queue
+                // never touches an invalidated VTCompressionSession (prevents SIGSEGV in FigSimpleMutexLock).
+                VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: .invalid)
+                VTCompressionSessionInvalidate(s)
+                self.session = nil
+            }
+        }
+    }
+
+    deinit {
+        close()
     }
 
     private static func extractAnnexB(from sampleBuffer: CMSampleBuffer) -> (Bool, Data)? {
@@ -968,6 +1014,10 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
     private var scStream: SCStream?
     private var encoder: H264Encoder?
     private var lastKeyframePayload: Data?
+    private var rebuildGeneration: UInt64 = 0
+    private var activeRebuildTask: Task<Void, Never>?
+    private var consecutiveRecoveries: Int = 0
+    private var receivedExplicitConfig: Bool = false
 
     private var preset: String = "smooth"
     private var maxWidth: Int = 1280
@@ -982,16 +1032,45 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
     private var windowFrames: Int = 0
     private var windowBytes: Int = 0
 
-    func startOrReconfigure(preset: String?, maxWidth: Int?, fps: Int?, bitrateKbps: Int?) {
-        stateLock.lock()
-        if let p = preset, !p.isEmpty { self.preset = p }
-        if let mw = maxWidth { self.maxWidth = max(480, min(2560, mw)) }
-        if let f = fps { self.fps = max(10, min(60, f)) }
-        if let br = bitrateKbps { self.bitrateKbps = max(250, min(6000, br)) }
-        stateLock.unlock()
+    func scheduleFallbackStart() {
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self else { return }
+            let shouldStart: Bool = self.stateLock.withLock {
+                return !self.receivedExplicitConfig && self.rebuildGeneration == 0
+            }
+            if shouldStart {
+                helperLog("no explicit config within 350ms, starting default smooth stream")
+                self.startOrReconfigure(preset: "smooth", maxWidth: 1280, fps: 30, bitrateKbps: 1000, explicit: false)
+            }
+        }
+    }
 
-        Task {
-            await self.rebuildStream()
+    func startOrReconfigure(
+        preset: String?,
+        maxWidth: Int?,
+        fps: Int?,
+        bitrateKbps: Int?,
+        explicit: Bool = true
+    ) {
+        let (gen, previousTask): (UInt64, Task<Void, Never>?) = stateLock.withLock {
+            if explicit { self.receivedExplicitConfig = true }
+            if let p = preset, !p.isEmpty { self.preset = p }
+            if let mw = maxWidth { self.maxWidth = max(480, min(2560, mw)) }
+            if let f = fps { self.fps = max(10, min(60, f)) }
+            if let br = bitrateKbps { self.bitrateKbps = max(250, min(6000, br)) }
+            self.rebuildGeneration &+= 1
+            return (self.rebuildGeneration, self.activeRebuildTask)
+        }
+
+        let task = Task { [weak self] in
+            await previousTask?.value
+            guard let self else { return }
+            let currentGen = self.stateLock.withLock { self.rebuildGeneration }
+            guard currentGen == gen else { return }
+            await self.rebuildStream(expectedGeneration: gen)
+        }
+        stateLock.withLock {
+            self.activeRebuildTask = task
         }
     }
 
@@ -1027,9 +1106,10 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
         input.releaseAllSync()
     }
 
-    private func rebuildStream() async {
+    private func rebuildStream(expectedGeneration: UInt64) async {
         // Check macOS Screen Recording permission first
         if !CGPreflightScreenCaptureAccess() {
+            helperLog("screen recording permission missing")
             _ = CGRequestScreenCaptureAccess()
             let axOk = AXIsProcessTrusted()
             sendJson(type: MSG_STATUS, dict: [
@@ -1056,10 +1136,14 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
         }
         oldEncoder?.close()
 
+        let stillLatestBeforeStart = stateLock.withLock { self.rebuildGeneration == expectedGeneration }
+        guard stillLatestBeforeStart else { return }
+
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             let mainId = CGMainDisplayID()
             guard let display = content.displays.first(where: { $0.displayID == mainId }) ?? content.displays.first else {
+                helperLog("no shareable display found")
                 sendJson(type: MSG_STATUS, dict: [
                     "t": "error",
                     "message": "Mac 未检测到可用显示器",
@@ -1087,6 +1171,7 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
                     self?.emitEncodedFrame(isKey: isKey, tsMs: tsMs, annexB: annexB)
                 }
             ) else {
+                helperLog("H264Encoder init failed for \(outW)x\(outH)")
                 sendJson(type: MSG_STATUS, dict: [
                     "t": "error",
                     "message": "VideoToolbox 硬件 H.264 编码器初始化失败",
@@ -1107,12 +1192,22 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
             try await stream.startCapture()
 
-            stateLock.withLock {
+            let committed: Bool = stateLock.withLock {
+                guard self.rebuildGeneration == expectedGeneration else { return false }
                 self.scStream = stream
                 self.encoder = newEncoder
                 self.encWidth = outW
                 self.encHeight = outH
+                self.consecutiveRecoveries = 0
+                return true
             }
+            if !committed {
+                try? await stream.stopCapture()
+                newEncoder.close()
+                return
+            }
+
+            helperLog("started stream gen=\(expectedGeneration) \(outW)x\(outH) fps=\(targetFps) br=\(targetBr)k preset=\(activePreset)")
 
             let axOk = AXIsProcessTrusted()
             if !axOk {
@@ -1136,6 +1231,7 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
                 "clipboard": true,
             ])
         } catch {
+            helperLog("SCStream start failed: \(error.localizedDescription)")
             sendJson(type: MSG_STATUS, dict: [
                 "t": "error",
                 "message": "ScreenCaptureKit 启动失败: \(error.localizedDescription)",
@@ -1163,6 +1259,29 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
+        let (isCurrent, attempt): (Bool, Int) = stateLock.withLock {
+            guard self.scStream === stream else { return (false, 0) }
+            self.consecutiveRecoveries += 1
+            return (true, self.consecutiveRecoveries)
+        }
+        guard isCurrent else {
+            helperLog("ignored didStopWithError from superseded SCStream: \(error.localizedDescription)")
+            return
+        }
+
+        helperLog("active SCStream stopped with error (attempt \(attempt)/3): \(error.localizedDescription)")
+        if attempt <= 3 {
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                guard let self else { return }
+                let shouldRetry = self.stateLock.withLock { self.scStream === stream }
+                if shouldRetry {
+                    helperLog("auto-recovering SCStream (attempt \(attempt)/3)...")
+                    self.startOrReconfigure(preset: nil, maxWidth: nil, fps: nil, bitrateKbps: nil, explicit: false)
+                }
+            }
+            return
+        }
+
         sendJson(type: MSG_STATUS, dict: [
             "t": "error",
             "message": "屏幕采集已中断: \(error.localizedDescription)",
@@ -1240,12 +1359,15 @@ private let helperApp: NSApplication = {
 
 private let controller = DesktopStreamController()
 
-// Start default "smooth" capture immediately (1280px, 30 FPS, ~1000 kbps => ~6-15 KB/frame)
-controller.startOrReconfigure(preset: "smooth", maxWidth: 1280, fps: 30, bitrateKbps: 1000)
+helperLog("DesktopStreamHelper booted")
+// Wait briefly (350ms) for the viewer's initial CMD_CONFIG so we don't spin up
+// and immediately tear down a redundant default stream on every connect.
+controller.scheduleFallbackStart()
 
 DispatchQueue.global(qos: .userInitiated).async {
     while true {
         guard let lenData = readExact(fd: STDIN_FILENO, count: 4) else {
+            helperLog("stdin EOF, releasing inputs and exiting cleanly")
             controller.releaseAllInputs()
             _exit(0)
         }

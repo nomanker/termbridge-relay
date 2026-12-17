@@ -335,6 +335,8 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
     }
     private var firstFrameRendered = false
     private var stopped = false
+    private var autoReconnectAttempts = 0
+    private var autoReconnectTask: Task<Void, Never>?
     private var localAxPollTimer: Timer?
 
     init(config: RelayConfig, resolvedRelayURL: String?, host: OnlineHost) {
@@ -345,18 +347,26 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
 
     func start() {
         stopped = false
+        autoReconnectAttempts = 0
+        autoReconnectTask?.cancel()
+        autoReconnectTask = nil
         refreshLocalAccessibilityStatus()
         startLocalAxPollingIfNeeded()
         connectClient()
     }
 
     func reconnect() {
+        autoReconnectAttempts = 0
+        autoReconnectTask?.cancel()
+        autoReconnectTask = nil
         displayView?.reset()
         connectClient()
     }
 
     func stop() {
         stopped = true
+        autoReconnectTask?.cancel()
+        autoReconnectTask = nil
         localAxPollTimer?.invalidate()
         localAxPollTimer = nil
         clipboardSync.stop()
@@ -512,6 +522,7 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
 
     func handleFirstFrameRendered() {
         firstFrameRendered = true
+        autoReconnectAttempts = 0
         overlayMessage = nil
         overlaySpinner = false
         statusColor = accessibilityGranted ? .green : .orange
@@ -589,26 +600,56 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
             onError: { [weak self] msg in
                 Task { @MainActor [weak self] in
                     guard let self, !self.stopped else { return }
-                    self.statusColor = .red
-                    self.statusText = "连接失败"
-                    self.overlayMessage = msg
-                    self.overlaySpinner = false
+                    let nonRetryable = msg.contains("指纹不匹配")
+                        || msg.contains("TLS")
+                        || msg.contains("SSL")
+                        || msg.contains("权限")
+                        || msg.contains("版本较旧")
+                    if !nonRetryable && self.autoReconnectAttempts < 3 {
+                        self.scheduleAutoReconnect(reason: msg)
+                    } else {
+                        self.statusColor = .red
+                        self.statusText = "连接失败"
+                        self.overlayMessage = msg
+                        self.overlaySpinner = false
+                    }
                 }
             },
             onClose: { [weak self] reason in
                 Task { @MainActor [weak self] in
                     guard let self, !self.stopped else { return }
                     if self.overlayMessage == nil {
-                        self.statusColor = .orange
-                        self.statusText = "已断开"
-                        self.overlayMessage = reason
-                        self.overlaySpinner = false
+                        if self.autoReconnectAttempts < 3 {
+                            self.scheduleAutoReconnect(reason: reason)
+                        } else {
+                            self.statusColor = .orange
+                            self.statusText = "已断开"
+                            self.overlayMessage = reason
+                            self.overlaySpinner = false
+                        }
                     }
                 }
             }
         )
         client = stream
         stream.connect()
+    }
+
+    private func scheduleAutoReconnect(reason: String) {
+        autoReconnectAttempts += 1
+        let attempt = autoReconnectAttempts
+        statusColor = .orange
+        statusText = "自动重连中 (\(attempt)/3)..."
+        overlayMessage = "\(reason)\n正在自动重连 (\(attempt)/3)..."
+        overlaySpinner = true
+
+        autoReconnectTask?.cancel()
+        autoReconnectTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard let self, !self.stopped, !Task.isCancelled else { return }
+            self.displayView?.reset()
+            self.connectClient()
+        }
     }
 }
 

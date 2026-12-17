@@ -118,10 +118,29 @@ defmodule TermbridgeRelay.Herdr.DesktopStream do
   @impl true
   def terminate(_reason, state) do
     if is_port(state.port) do
+      os_pid =
+        try do
+          case Port.info(state.port, :os_pid) do
+            {:os_pid, pid} when is_integer(pid) -> pid
+            _ -> nil
+          end
+        catch
+          _, _ -> nil
+        end
+
       try do
         Port.close(state.port)
       catch
         _, _ -> :ok
+      end
+
+      if is_integer(os_pid) do
+        # Give DesktopStreamHelper a brief moment to exit cleanly on stdin EOF,
+        # then SIGTERM if it is still lingering so zombie helpers never pile up.
+        Task.start(fn ->
+          Process.sleep(250)
+          _ = System.cmd("kill", ["-TERM", Integer.to_string(os_pid)], stderr_to_stdout: true)
+        end)
       end
     end
 

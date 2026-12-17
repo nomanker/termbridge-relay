@@ -88,7 +88,8 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
        connected: false,
        notify: notify,
        streams: %{},
-       monitors: %{}
+       monitors: %{},
+       desktop_stream_key: nil
      }}
   end
 
@@ -506,6 +507,15 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
 
   defp open_desktop_stream(client_id, stream_id, state) do
     key = {client_id, stream_id}
+    # Always close any prior desktop capture stream (even from a stale previous client_id)
+    # so only one ScreenCaptureKit + VideoToolbox DesktopStreamHelper runs on the Mac at a time.
+    state =
+      if state.desktop_stream_key != nil and state.desktop_stream_key != key do
+        close_stream(state, state.desktop_stream_key)
+      else
+        state
+      end
+
     state = close_stream(state, key)
 
     case DesktopStream.start(owner: self(), stream_key: key) do
@@ -517,16 +527,17 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
         %{
           state
           | streams: Map.put(state.streams, key, worker_pid),
-            monitors: Map.put(state.monitors, ref, key)
+            monitors: Map.put(state.monitors, ref, key),
+            desktop_stream_key: key
         }
 
       {:error, :helper_not_found} ->
         send_stream_error(state, client_id, stream_id, "desktop h264 helper unavailable on this host")
-        state
+        %{state | desktop_stream_key: nil}
 
       {:error, reason} ->
         send_stream_error(state, client_id, stream_id, "desktop stream start failed: #{inspect(reason)}")
-        state
+        %{state | desktop_stream_key: nil}
     end
   end
 
@@ -604,13 +615,15 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
   end
 
   defp close_stream(state, key) do
+    desktop_key = if state.desktop_stream_key == key, do: nil, else: state.desktop_stream_key
+
     case Map.pop(state.streams, key) do
       {nil, _} ->
-        state
+        %{state | desktop_stream_key: desktop_key}
 
       {worker_pid, streams} ->
         UnixStream.close(worker_pid)
-        %{state | streams: streams}
+        %{state | streams: streams, desktop_stream_key: desktop_key}
     end
   end
 
@@ -619,11 +632,18 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
       Enum.split_with(state.streams, fn {{cid, _sid}, _pid} -> cid == client_id end)
 
     Enum.each(to_close, fn {_key, pid} -> UnixStream.close(pid) end)
-    %{state | streams: Map.new(keep)}
+
+    desktop_key =
+      case state.desktop_stream_key do
+        {^client_id, _} -> nil
+        other -> other
+      end
+
+    %{state | streams: Map.new(keep), desktop_stream_key: desktop_key}
   end
 
   defp close_all_streams(state) do
     Enum.each(state.streams, fn {_key, pid} -> UnixStream.close(pid) end)
-    %{state | streams: %{}, monitors: %{}}
+    %{state | streams: %{}, monitors: %{}, desktop_stream_key: nil}
   end
 end
