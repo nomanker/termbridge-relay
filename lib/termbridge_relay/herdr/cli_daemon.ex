@@ -20,6 +20,9 @@ defmodule TermbridgeRelay.Herdr.CliDaemon do
   alias TermbridgeRelay.Transport.RelayClient
 
   @default_call_timeout_ms 15_000
+  @push_apk_timeout_ms 180_000
+  @max_push_apk_bytes 150 * 1024 * 1024
+  @push_apk_chunk_bytes 32 * 1024
   @max_socket_line_bytes 262_144
 
   def default_socket_path do
@@ -135,6 +138,26 @@ defmodule TermbridgeRelay.Herdr.CliDaemon do
       enqueue_stream_call(requested_host, "phone-use", Jason.encode!(req) <> "\n", from, state)
     else
       {:reply, %{"ok" => false, "error" => "missing req object for phone command"}, state}
+    end
+  end
+
+  def handle_call({:rpc, %{"cmd" => "push_apk"} = msg}, from, state) do
+    requested_host = msg["host_id"] || ""
+    raw_path = msg["path"] || ""
+
+    case prepare_apk_file(raw_path) do
+      {:ok, meta} ->
+        enqueue_stream_call(
+          requested_host,
+          "push-apk",
+          {:file_stream, meta},
+          from,
+          state,
+          @push_apk_timeout_ms
+        )
+
+      {:error, reason} ->
+        {:reply, %{"ok" => false, "error" => reason}, state}
     end
   end
 
@@ -258,7 +281,7 @@ defmodule TermbridgeRelay.Herdr.CliDaemon do
 
   # --- Stream Lifecycle Helpers ---
 
-  defp enqueue_stream_call(requested_host, target, payload, from, state) do
+  defp enqueue_stream_call(requested_host, target, payload, from, state, timeout_ms \\ @default_call_timeout_ms) do
     host_id =
       if is_binary(requested_host) and requested_host != "" do
         requested_host
@@ -278,12 +301,12 @@ defmodule TermbridgeRelay.Herdr.CliDaemon do
           sess = Map.fetch!(state.sessions, host_id)
 
           if sess.ready do
-            state = dispatch_stream(host_id, target, payload, from, state)
+            state = dispatch_stream(host_id, target, payload, from, state, timeout_ms)
             {:noreply, state}
           else
             ref = make_ref()
             timer = Process.send_after(self(), {:pending_timeout, host_id, ref}, @default_call_timeout_ms)
-            item = %{ref: ref, target: target, payload: payload, from: from, timer: timer}
+            item = %{ref: ref, target: target, payload: payload, from: from, timer: timer, timeout_ms: timeout_ms}
             updated = %{sess | pending: sess.pending ++ [item]}
             {:noreply, put_in(state.sessions[host_id], updated)}
           end
@@ -377,15 +400,22 @@ defmodule TermbridgeRelay.Herdr.CliDaemon do
 
         Enum.reduce(pending, state, fn item, acc ->
           Process.cancel_timer(item.timer)
-          dispatch_stream(host_id, item.target, item.payload, item.from, acc)
+          dispatch_stream(
+            host_id,
+            item.target,
+            item.payload,
+            item.from,
+            acc,
+            Map.get(item, :timeout_ms, @default_call_timeout_ms)
+          )
         end)
     end
   end
 
-  defp dispatch_stream(host_id, target, payload, from, state) do
+  defp dispatch_stream(host_id, target, payload, from, state, timeout_ms) do
     sess = Map.fetch!(state.sessions, host_id)
     stream_id = sess.next_stream_id
-    timer = Process.send_after(self(), {:call_timeout, host_id, stream_id}, @default_call_timeout_ms)
+    timer = Process.send_after(self(), {:call_timeout, host_id, stream_id}, timeout_ms)
 
     entry = %{
       target: target,
@@ -408,15 +438,88 @@ defmodule TermbridgeRelay.Herdr.CliDaemon do
   defp handle_stream_open_ok(host_id, stream_id, state) do
     with sess when not is_nil(sess) <- Map.get(state.sessions, host_id),
          entry when not is_nil(entry) <- Map.get(sess.streams, stream_id) do
-      if is_binary(entry.payload) do
-        _ = RelayClient.send_binary(sess.pid, Frame.encode_stream_data(stream_id, entry.payload))
-        _ = RelayClient.send_binary(sess.pid, Frame.encode_stream_half_close(stream_id))
+      case entry.payload do
+        bin when is_binary(bin) ->
+          _ = RelayClient.send_binary(sess.pid, Frame.encode_stream_data(stream_id, bin))
+          _ = RelayClient.send_binary(sess.pid, Frame.encode_stream_half_close(stream_id))
+
+        {:file_stream, meta} ->
+          relay_pid = sess.pid
+
+          Task.start(fn ->
+            stream_apk_file(relay_pid, stream_id, meta)
+          end)
+
+        _ ->
+          :ok
       end
 
       state
     else
       _ -> state
     end
+  end
+
+  defp prepare_apk_file(raw_path) when is_binary(raw_path) do
+    trimmed = String.trim(raw_path)
+
+    if trimmed == "" do
+      {:error, "missing APK file path"}
+    else
+      expanded = Path.expand(trimmed)
+
+      with {:ok, %File.Stat{type: :regular, size: size}} <- File.stat(expanded),
+           true <- size > 4 and size <= @max_push_apk_bytes,
+           {:ok, head} <- read_first_bytes(expanded, 4),
+           true <- head == <<"PK", 3, 4>> do
+        sha256 = compute_file_sha256(expanded)
+        {:ok, %{path: expanded, name: Path.basename(expanded), size: size, sha256: sha256}}
+      else
+        {:error, reason} -> {:error, "cannot read APK file #{expanded}: #{inspect(reason)}"}
+        false -> {:error, "file is not a valid APK/ZIP or exceeds 150 MB limit: #{expanded}"}
+        _ -> {:error, "invalid APK file: #{expanded}"}
+      end
+    end
+  end
+
+  defp read_first_bytes(path, count) do
+    File.open(path, [:read, :binary], fn io ->
+      IO.binread(io, count)
+    end)
+    |> case do
+      {:ok, bin} when is_binary(bin) -> {:ok, bin}
+      {:ok, _} -> {:error, :eof}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp compute_file_sha256(path) do
+    path
+    |> File.stream!(@push_apk_chunk_bytes, [:raw, :binary])
+    |> Enum.reduce(:crypto.hash_init(:sha256), fn chunk, acc ->
+      :crypto.hash_update(acc, chunk)
+    end)
+    |> :crypto.hash_final()
+    |> Base.encode16(case: :lower)
+  end
+
+  defp stream_apk_file(relay_pid, stream_id, %{path: path, name: name, size: size, sha256: sha256}) do
+    header = Jason.encode!(%{"name" => name, "size" => size, "sha256" => sha256}) <> "\n"
+    _ = RelayClient.send_binary(relay_pid, Frame.encode_stream_data(stream_id, header))
+
+    path
+    |> File.stream!(@push_apk_chunk_bytes, [:raw, :binary])
+    |> Enum.with_index(1)
+    |> Enum.each(fn {chunk, idx} ->
+      _ = RelayClient.send_binary(relay_pid, Frame.encode_stream_data(stream_id, chunk))
+      if rem(idx, 8) == 0, do: Process.sleep(2)
+    end)
+
+    _ = RelayClient.send_binary(relay_pid, Frame.encode_stream_half_close(stream_id))
+  rescue
+    e ->
+      Logger.warning("[cli-daemon] push-apk stream failed: #{Exception.message(e)}")
+      _ = RelayClient.send_binary(relay_pid, Frame.encode_stream_close(stream_id))
   end
 
   defp handle_stream_data(host_id, stream_id, chunk, state) do
@@ -590,7 +693,14 @@ defmodule TermbridgeRelay.Herdr.CliDaemon do
       with {:ok, line} <- :gen_tcp.recv(sock, 0, 5_000),
            {:ok, req} when is_map(req) <- Jason.decode(String.trim(line)) do
         try do
-          GenServer.call(daemon, {:rpc, req}, @default_call_timeout_ms + 2_000)
+          call_timeout =
+            if req["cmd"] == "push_apk" do
+              @push_apk_timeout_ms + 5_000
+            else
+              @default_call_timeout_ms + 2_000
+            end
+
+          GenServer.call(daemon, {:rpc, req}, call_timeout)
         catch
           :exit, reason -> %{"ok" => false, "error" => "cli daemon call failed: #{inspect(reason)}"}
         end

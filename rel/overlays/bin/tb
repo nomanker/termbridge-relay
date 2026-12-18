@@ -36,6 +36,7 @@ def print_help() -> None:
 
 用法:
   tb phone <action> [args...]    无障碍 AX 树远程操控 Android（快速、精准、支持外网/5G）
+  tb android push-apk <apk>      经 Relay 隧道直推本地 APK 到手机并弹出系统安装器（免 ADB/免 GitHub）
   tb diag [--json] [--host ID]   拉取手机脱敏运行日志与状态
   tb hosts [--json]              列出当前中继房间在线主机
   tb upload <file> [opts...]     上传本地文件到远端 Mac
@@ -512,6 +513,79 @@ def cmd_hosts(argv: List[str]) -> int:
     return 0
 
 
+def cmd_push_apk(argv: List[str]) -> int:
+    opts, pos = parse_common_flags(argv)
+    if not pos or pos[0] in ("-h", "--help", "help"):
+        eprint("Usage: tb android push-apk <path/to/app.apk> [--host <diag-host-id>] [--json]")
+        return 0 if pos else 2
+
+    apk_path = os.path.abspath(os.path.expanduser(pos[0]))
+    if not os.path.isfile(apk_path):
+        eprint(f"error: APK file not found: {apk_path}")
+        return 2
+
+    size_mb = os.path.getsize(apk_path) / (1024.0 * 1024.0)
+    if not opts["json"]:
+        print(f"pushing {os.path.basename(apk_path)} ({size_mb:.1f} MB) over Relay tunnel...")
+
+    # Stage a temporary copy inside /tmp so the GUI app's BEAM daemon never hits
+    # macOS TCC permission blocks when the source APK lives in ~/Downloads or ~/Desktop.
+    staged_dir = tempfile.mkdtemp(prefix="tb-push-apk-")
+    staged_path = os.path.join(staged_dir, os.path.basename(apk_path))
+    try:
+        with open(apk_path, "rb") as src, open(staged_path, "wb") as dst:
+            while True:
+                buf = src.read(256 * 1024)
+                if not buf:
+                    break
+                dst.write(buf)
+        data = call_daemon(
+            {"cmd": "push_apk", "host_id": opts["host"], "path": staged_path},
+            timeout_s=185.0,
+        )
+    finally:
+        try:
+            subprocess.run(["rm", "-rf", staged_dir], check=False)
+        except OSError:
+            pass
+
+    if data is None:
+        eprint("error: local TermBridge CLI daemon is not running (open Tether on Mac first)")
+        return 1
+
+    if opts["json"]:
+        print(json.dumps(data, ensure_ascii=False))
+        return 0 if data.get("ok") else 1
+
+    if not data.get("ok"):
+        err = str(data.get("error", "unknown error"))
+        if "unsupported reverse stream target" in err.lower():
+            eprint("error: 手机端版本较旧，尚未支持 push-apk（请先将手机升级到 v0.12.1+，之后即可永久免 ADB/免 GitHub 直推）")
+        else:
+            eprint(f"error: {err}")
+        return 1
+
+    launched = bool(data.get("launched"))
+    needs_perm = bool(data.get("needs_permission"))
+    print(
+        f"ok=true name={data.get('name', '')} bytes={data.get('bytes', 0)} "
+        f"sha256={str(data.get('sha256', ''))[:12]} launched={str(launched).lower()}"
+    )
+    if needs_perm:
+        print("提示：请在手机弹出的权限页允许 Tether「安装未知应用」，然后重新执行本命令即可拉起安装。")
+    return 0
+
+
+def cmd_android(argv: List[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        eprint("Usage: tb android push-apk <path/to/app.apk> [--host <diag-host-id>] [--json]")
+        return 0
+    if argv[0] in ("push-apk", "push_apk", "install"):
+        return cmd_push_apk(argv[1:])
+    eprint(f"Unknown android subcommand: {argv[0]} (supported: push-apk)")
+    return 2
+
+
 def exec_sibling(name: str, argv: List[str]) -> int:
     target = os.path.join(BIN_DIR, name)
     if not os.path.exists(target):
@@ -531,6 +605,10 @@ def main() -> int:
 
     if cmd == "phone":
         return cmd_phone(rest)
+    if cmd == "android":
+        return cmd_android(rest)
+    if cmd in ("push-apk", "push_apk"):
+        return cmd_push_apk(rest)
     if cmd == "diag":
         return cmd_diag(rest)
     if cmd == "hosts":

@@ -199,6 +199,9 @@ object AppUpdater {
         val tmp = File(dir, "termbridge-herdr-update.apk.part")
         if (tmp.exists()) tmp.delete()
 
+        val startMs = System.currentTimeMillis()
+        AppDiagnostics.info("UPDATE", "downloading ${info.tagName} (${info.sizeBytes}B) from GitHub")
+
         val req = Request.Builder()
             .url(info.downloadUrl)
             .header("User-Agent", "TermBridgeHerdr-Android/${BuildConfig.VERSION_NAME}")
@@ -206,11 +209,13 @@ object AppUpdater {
 
         client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
+                AppDiagnostics.error("UPDATE", "download failed HTTP ${resp.code}")
                 throw IllegalStateException("下载 APK 失败 (HTTP ${resp.code})")
             }
             val body = resp.body
             val total = body.contentLength().takeIf { it > 0 } ?: info.sizeBytes
             var downloaded = 0L
+            var nextLogPct = 25
             body.byteStream().use { input ->
                 FileOutputStream(tmp).use { output ->
                     val buf = ByteArray(32 * 1024)
@@ -220,12 +225,23 @@ object AppUpdater {
                         output.write(buf, 0, read)
                         downloaded += read
                         val progress = if (total > 0) (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
+                        if (progress != null) {
+                            val pct = (progress * 100).toInt()
+                            if (pct >= nextLogPct) {
+                                val elapsedSec = maxOf(0.1, (System.currentTimeMillis() - startMs) / 1000.0)
+                                val kbps = (downloaded / 1024.0 / elapsedSec).toInt()
+                                AppDiagnostics.info("UPDATE", "download ${pct}% (${downloaded / 1024}KB, ${kbps}KB/s)")
+                                nextLogPct += 25
+                            }
+                        }
                         onProgress(progress)
                     }
                     output.flush()
                 }
             }
         }
+        val totalSec = maxOf(0.1, (System.currentTimeMillis() - startMs) / 1000.0)
+        AppDiagnostics.info("UPDATE", "download complete (${tmp.length() / 1024}KB in ${"%.1f".format(totalSec)}s)")
 
         if (target.exists()) target.delete()
         if (!tmp.renameTo(target)) {
