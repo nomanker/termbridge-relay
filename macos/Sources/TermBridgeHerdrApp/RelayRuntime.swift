@@ -211,6 +211,30 @@ final class RelayRuntime: ObservableObject {
         }
     }
 
+    func openNativeHerdrSSH(host: OnlineHost) {
+        guard config.isConfigured else {
+            lastError = "请先配置中继连接"
+            return
+        }
+        guard host.hostID.hasPrefix("herdr-") else {
+            lastError = "目标主机不是 Herdr Host（需开启「共享本机 Herdr」）"
+            return
+        }
+        let terminal = TerminalApp(rawValue: config.preferredTerminal) ?? TerminalApp.defaultInstalled()
+        do {
+            let alias = try SshConfigManager.syncHost(host, allHosts: onlineHosts, profileID: config.id)
+            try TerminalLauncher.launchNativeHerdrSSH(
+                sshAlias: alias,
+                targetHostName: host.name,
+                terminal: terminal
+            )
+            activeRemoteHostID = host.hostID
+            showToast("已写入 ~/.ssh/config (\(alias)) 并用原生 herdr --remote 打开")
+        } catch {
+            lastError = "原生 SSH 启动失败：\(error.localizedDescription)"
+        }
+    }
+
     func openRemoteDesktop(host: OnlineHost) {
         guard config.isConfigured else {
             lastError = "请先配置中继连接"

@@ -8,6 +8,7 @@ let package = Package(
         .executable(name: "TermBridgeHerdrApp", targets: ["TermBridgeHerdrApp"]),
         .executable(name: "VncJpegEncoder", targets: ["VncJpegEncoder"]),
         .executable(name: "DesktopStreamHelper", targets: ["DesktopStreamHelper"]),
+        .executable(name: "TetherSshProxy", targets: ["TetherSshProxy"]),
     ],
     targets: [
         .executableTarget(
@@ -21,6 +22,10 @@ let package = Package(
         .executableTarget(
             name: "DesktopStreamHelper",
             path: "Sources/DesktopStreamHelper"
+        ),
+        .executableTarget(
+            name: "TetherSshProxy",
+            path: "Sources/TetherSshProxy"
         ),
     ]
 )

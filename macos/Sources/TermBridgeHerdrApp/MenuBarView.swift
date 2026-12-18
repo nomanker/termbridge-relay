@@ -300,13 +300,21 @@ struct MenuBarView: View {
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                                 .help("打开 \(host.name) 的实时硬件 H.264 远程桌面")
+
+                                Button("SSH") {
+                                    runtime.openNativeHerdrSSH(host: host)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .help("原生 herdr --remote SSH 直连（自动写入 ~/.ssh/config，支持压缩与 herdr machine add）")
                             }
-                            Button("用 Herdr 打开") {
+                            Button("隧道") {
                                 runtime.openRemoteHerdr(host: host)
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.bordered)
                             .controlSize(.small)
                             .disabled(!isHerdrHost)
+                            .help("免 SSH 配置直接通过本地 Socket 隧道打开 \(host.name) 的 Herdr")
                         }
                         .padding(8)
                         .background(Color.primary.opacity(0.05))

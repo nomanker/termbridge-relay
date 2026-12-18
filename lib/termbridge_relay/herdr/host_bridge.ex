@@ -51,6 +51,7 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
     herdr_socket = Settings.resolve_herdr_socket(opts)
     herdr_client_socket = derive_client_socket(herdr_socket)
     vnc_port = Keyword.get(opts, :vnc_port, 5900)
+    ssh_port = Keyword.get(opts, :ssh_port, 22)
     reconnect? = Keyword.get(opts, :reconnect, true)
     notify = Keyword.get(opts, :notify)
 
@@ -84,6 +85,7 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
        herdr_socket: herdr_socket,
        herdr_client_socket: herdr_client_socket,
        vnc_port: vnc_port,
+       ssh_port: ssh_port,
        relay_pid: relay_pid,
        connected: false,
        notify: notify,
@@ -223,6 +225,9 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
 
       {:ok, {:stream_open, stream_id, "desktop"}} ->
         open_desktop_stream(client_id, stream_id, state)
+
+      {:ok, {:stream_open, stream_id, "ssh"}} ->
+        open_ssh_stream(client_id, stream_id, state)
 
       {:ok, {:stream_open, stream_id, "herdr-client"}} ->
         open_unix_stream(client_id, stream_id, state.herdr_client_socket, state)
@@ -499,6 +504,51 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
           client_id,
           stream_id,
           "无法连接本机屏幕共享 (127.0.0.1:#{state.vnc_port}): #{inspect(reason)}"
+        )
+
+        state
+    end
+  end
+
+  defp open_ssh_stream(client_id, stream_id, state) do
+    key = {client_id, stream_id}
+    state = close_stream(state, key)
+    port = state.ssh_port
+
+    case connect_dev_loopback({127, 0, 0, 1}, port, [:binary, active: false, nodelay: true, exit_on_close: false]) do
+      {:ok, socket} ->
+        {:ok, worker_pid} =
+          UnixStream.start_link(socket: socket, owner: self(), stream_key: key)
+
+        :ok = :gen_tcp.controlling_process(socket, worker_pid)
+        UnixStream.activate(worker_pid)
+        ref = Process.monitor(worker_pid)
+
+        ack = Frame.encode_envelope(client_id, Frame.encode_stream_open_ok(stream_id))
+        RelayClient.send_binary(state.relay_pid, ack)
+
+        %{
+          state
+          | streams: Map.put(state.streams, key, worker_pid),
+            monitors: Map.put(state.monitors, ref, key)
+        }
+
+      {:error, :econnrefused} ->
+        send_stream_error(
+          state,
+          client_id,
+          stream_id,
+          "远端 Mac 未开启「远程登录 (SSH)」(127.0.0.1:#{port} 未监听)。请在远端 Mac「系统设置 → 通用 → 共享」中打开「远程登录」。"
+        )
+
+        state
+
+      {:error, reason} ->
+        send_stream_error(
+          state,
+          client_id,
+          stream_id,
+          "无法连接远端本机 SSH (127.0.0.1:#{port}): #{inspect(reason)}"
         )
 
         state

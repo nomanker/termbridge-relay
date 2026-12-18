@@ -68,7 +68,38 @@ enum TerminalLauncher {
 
         try script.write(to: scriptURL, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+        try openScript(scriptURL, in: terminal)
+    }
 
+    /// Launches native `herdr --remote <sshAlias>` using the SSH host entry configured
+    /// in `~/.ssh/config` (backed by `TetherSshProxy` over Tether's encrypted Relay with
+    /// OpenSSH `-C` compression and `ControlPersist` multiplexing).
+    static func launchNativeHerdrSSH(
+        sshAlias: String,
+        targetHostName: String,
+        terminal: TerminalApp
+    ) throws {
+        let scriptURL = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("tether-ssh-launch-\(UUID().uuidString.prefix(8)).sh")
+
+        let script = """
+        #!/usr/bin/env bash
+        rm -f "$0"
+        set -euo pipefail
+        unset HERDR HERDR_SESSION HERDR_PANE_ID HERDR_WORKSPACE_ID HERDR_TAB_ID HERDR_SOCKET_PATH
+        export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+        printf '\\033]0;Herdr SSH · %s\\007' \(shellQuote(targetHostName))
+        echo "正在通过原生 SSH 隧道连接到 \(targetHostName) (\(sshAlias))..."
+        echo "提示：如需永久加入本机 Herdr 左侧多机栏，运行：herdr machine add \(sshAlias)"
+        exec herdr --remote \(shellQuote(sshAlias))
+        """
+
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+        try openScript(scriptURL, in: terminal)
+    }
+
+    private static func openScript(_ scriptURL: URL, in terminal: TerminalApp) throws {
         switch terminal {
         case .iterm:
             let appleScript = """

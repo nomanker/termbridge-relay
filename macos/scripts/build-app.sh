@@ -32,6 +32,7 @@ BIN_DIR="$(cd "$MACOS_DIR" && swift build -c release --show-bin-path)"
 SWIFT_BIN="$BIN_DIR/TermBridgeHerdrApp"
 JPEG_BIN="$BIN_DIR/VncJpegEncoder"
 DESKTOP_BIN="$BIN_DIR/DesktopStreamHelper"
+SSH_PROXY_BIN="$BIN_DIR/TetherSshProxy"
 
 echo "==> 3/4 Assembling $APP_BUNDLE..."
 rm -rf "$APP_BUNDLE"
@@ -45,6 +46,9 @@ chmod +x "$APP_BUNDLE/Contents/MacOS/VncJpegEncoder"
 
 cp "$DESKTOP_BIN" "$APP_BUNDLE/Contents/MacOS/DesktopStreamHelper"
 chmod +x "$APP_BUNDLE/Contents/MacOS/DesktopStreamHelper"
+
+cp "$SSH_PROXY_BIN" "$APP_BUNDLE/Contents/MacOS/TetherSshProxy"
+chmod +x "$APP_BUNDLE/Contents/MacOS/TetherSshProxy"
 
 cp -R "$REPO_ROOT/_build/prod/rel/termbridge_relay/." "$APP_BUNDLE/Contents/Resources/relay/"
 
@@ -134,6 +138,10 @@ fi
 if [ -f "$APP_BUNDLE/Contents/MacOS/DesktopStreamHelper" ]; then
   codesign --force --sign "$SIGN_IDENTITY" -i "dev.termbridge.herdr-menu.desktop-helper" \
     "$APP_BUNDLE/Contents/MacOS/DesktopStreamHelper"
+fi
+if [ -f "$APP_BUNDLE/Contents/MacOS/TetherSshProxy" ]; then
+  codesign --force --sign "$SIGN_IDENTITY" -i "dev.termbridge.herdr-menu.ssh-proxy" \
+    "$APP_BUNDLE/Contents/MacOS/TetherSshProxy"
 fi
 codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
 
