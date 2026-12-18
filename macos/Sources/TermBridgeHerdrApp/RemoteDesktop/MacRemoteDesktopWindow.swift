@@ -608,6 +608,12 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
                 guard let self else { return }
                 self.audioPlayer.enqueue(aacData: aac)
             },
+            onCaret: { [weak self] rectNorm in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.stopped else { return }
+                    self.displayView?.remoteCaretNormalized = rectNorm
+                }
+            },
             onPermissionRequired: { [weak self] msg, ax in
                 Task { @MainActor [weak self] in
                     guard let self, !self.stopped else { return }

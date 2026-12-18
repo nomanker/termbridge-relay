@@ -32,6 +32,7 @@ private let MSG_DELTA: UInt8 = 0x03
 private let MSG_STATUS: UInt8 = 0x04
 private let MSG_CLIPBOARD: UInt8 = 0x05
 private let MSG_AUDIO: UInt8 = 0x06
+private let MSG_CARET: UInt8 = 0x07
 
 private let CMD_CONFIG: UInt8 = 0x10
 private let CMD_REQ_KEYFRAME: UInt8 = 0x11
@@ -164,6 +165,7 @@ private final class H264Encoder {
     private let onEncoded: (Bool, UInt64, Data) -> Void
     private var forceNextKey = true
     private var closed = false
+    private var inFlightFrames = 0
     private let closedLock = NSLock()
 
     init?(width: Int, height: Int, fps: Int, bitrateKbps: Int, onEncoded: @escaping (Bool, UInt64, Data) -> Void) {
@@ -225,9 +227,20 @@ private final class H264Encoder {
     }
 
     func encode(pixelBuffer: CVPixelBuffer, pts: CMTime, tsMs: UInt64) {
-        if isClosed() { return }
+        closedLock.lock()
+        if closed || inFlightFrames >= 2 {
+            closedLock.unlock()
+            return
+        }
+        inFlightFrames += 1
+        closedLock.unlock()
+
         encodeQueue.async { [weak self] in
-            guard let self, !self.isClosed(), let sess = self.session else { return }
+            guard let self else { return }
+            guard !self.isClosed(), let sess = self.session else {
+                self.decrementInFlight()
+                return
+            }
             let needKey = self.forceNextKey
             self.forceNextKey = false
 
@@ -237,7 +250,7 @@ private final class H264Encoder {
             }
 
             let callback = self.onEncoded
-            VTCompressionSessionEncodeFrame(
+            let st = VTCompressionSessionEncodeFrame(
                 sess,
                 imageBuffer: pixelBuffer,
                 presentationTimeStamp: pts,
@@ -245,12 +258,23 @@ private final class H264Encoder {
                 frameProperties: frameProps,
                 infoFlagsOut: nil
             ) { [weak self] status, _, sampleBuffer in
-                guard let self, !self.isClosed() else { return }
+                guard let self else { return }
+                self.decrementInFlight()
+                guard !self.isClosed() else { return }
                 guard status == noErr, let sample = sampleBuffer else { return }
                 guard let (isKey, annexB) = Self.extractAnnexB(from: sample), !annexB.isEmpty else { return }
                 callback(isKey, tsMs, annexB)
             }
+            if st != noErr {
+                self.decrementInFlight()
+            }
         }
+    }
+
+    private func decrementInFlight() {
+        closedLock.lock()
+        if inFlightFrames > 0 { inFlightFrames -= 1 }
+        closedLock.unlock()
     }
 
     func close() {
@@ -351,10 +375,12 @@ private final class InputInjector {
     private var displayBounds: CGRect = CGDisplayBounds(CGMainDisplayID())
     private var leftDown = false
     private var rightDown = false
+    private var lastCursorPoint = CGPoint(x: -9999, y: -9999)
     private var heldModifiers = Set<CGKeyCode>()
     private var heldKeys = Set<CGKeyCode>()
     private let appSwitcher = RemoteAppSwitcher()
     var onRemoteCopyTriggered: (() -> Void)?
+    var onInputMayMoveCaret: (() -> Void)?
 
     func updateDisplayBounds(_ rect: CGRect) {
         queue.async { self.displayBounds = rect }
@@ -439,6 +465,7 @@ private final class InputInjector {
             let modFlags = self.modifierFlags()
             switch action {
             case 0: // move / drag
+                self.lastCursorPoint = pt
                 let type: CGEventType = self.leftDown ? .leftMouseDragged : (self.rightDown ? .rightMouseDragged : .mouseMoved)
                 let btn: CGMouseButton = self.rightDown ? .right : .left
                 if let ev = CGEvent(mouseEventSource: self.eventSource, mouseType: type, mouseCursorPosition: pt, mouseButton: btn) {
@@ -447,6 +474,7 @@ private final class InputInjector {
                 }
 
             case 1: // left down
+                self.lastCursorPoint = pt
                 self.leftDown = true
                 if let ev = CGEvent(mouseEventSource: self.eventSource, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left) {
                     ev.flags = modFlags
@@ -454,13 +482,16 @@ private final class InputInjector {
                 }
 
             case 2: // left up
+                self.lastCursorPoint = pt
                 self.leftDown = false
                 if let ev = CGEvent(mouseEventSource: self.eventSource, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
                     ev.flags = modFlags
                     ev.post(tap: .cghidEventTap)
                 }
+                self.onInputMayMoveCaret?()
 
             case 3: // right down
+                self.lastCursorPoint = pt
                 self.rightDown = true
                 if let ev = CGEvent(mouseEventSource: self.eventSource, mouseType: .rightMouseDown, mouseCursorPosition: pt, mouseButton: .right) {
                     ev.flags = modFlags
@@ -468,6 +499,7 @@ private final class InputInjector {
                 }
 
             case 4: // right up
+                self.lastCursorPoint = pt
                 self.rightDown = false
                 if let ev = CGEvent(mouseEventSource: self.eventSource, mouseType: .rightMouseUp, mouseCursorPosition: pt, mouseButton: .right) {
                     ev.flags = modFlags
@@ -475,19 +507,26 @@ private final class InputInjector {
                 }
 
             case 5: // scroll
-                CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+                // Only emit mouseMoved if pointer actually moved (> 1.5px), avoiding flooding
+                // mouse-tracking TUI apps like Herdr/tmux/Vim with redundant motion events during scrolling.
+                if hypot(pt.x - self.lastCursorPoint.x, pt.y - self.lastCursorPoint.y) > 1.5 {
+                    self.lastCursorPoint = pt
+                    CGEvent(mouseEventSource: self.eventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+                }
                 if let scroll = CGEvent(
-                    scrollWheelEvent2Source: nil,
+                    scrollWheelEvent2Source: self.eventSource,
                     units: .pixel,
                     wheelCount: 2,
                     wheel1: scrollDy,
                     wheel2: scrollDx,
                     wheel3: 0
                 ) {
+                    scroll.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
                     scroll.post(tap: .cghidEventTap)
                 }
 
             case 6: // atomic left click
+                self.lastCursorPoint = pt
                 CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
                 let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left)
                 down?.setIntegerValueField(.mouseEventClickState, value: 1)
@@ -495,13 +534,16 @@ private final class InputInjector {
                 let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left)
                 up?.setIntegerValueField(.mouseEventClickState, value: 1)
                 up?.post(tap: .cghidEventTap)
+                self.onInputMayMoveCaret?()
 
             case 7: // atomic right click
+                self.lastCursorPoint = pt
                 CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .right)?.post(tap: .cghidEventTap)
                 CGEvent(mouseEventSource: nil, mouseType: .rightMouseDown, mouseCursorPosition: pt, mouseButton: .right)?.post(tap: .cghidEventTap)
                 CGEvent(mouseEventSource: nil, mouseType: .rightMouseUp, mouseCursorPosition: pt, mouseButton: .right)?.post(tap: .cghidEventTap)
 
             case 8: // double click
+                self.lastCursorPoint = pt
                 CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
                 for count in 1...2 {
                     let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left)
@@ -511,6 +553,7 @@ private final class InputInjector {
                     up?.setIntegerValueField(.mouseEventClickState, value: Int64(count))
                     up?.post(tap: .cghidEventTap)
                 }
+                self.onInputMayMoveCaret?()
 
             default:
                 break
@@ -525,12 +568,15 @@ private final class InputInjector {
         queue.async {
             if kind == "text", let text = obj["text"] as? String, !text.isEmpty {
                 self.injectUnicodeString(text)
+                self.onInputMayMoveCaret?()
             } else if kind == "key", let key = obj["key"] as? String {
                 self.injectSpecialKey(key)
+                self.onInputMayMoveCaret?()
             } else if kind == "raw_key", let keyCode = (obj["keyCode"] as? NSNumber)?.uint16Value {
                 let mask = (obj["flags"] as? NSNumber)?.uint32Value ?? 0
                 let flags = self.modifierFlags(combining: mask)
                 self.postKey(code: CGKeyCode(keyCode), flags: flags)
+                self.onInputMayMoveCaret?()
             } else if kind == "key_event", let keyCode = (obj["keyCode"] as? NSNumber)?.uint16Value {
                 let down = (obj["down"] as? Bool) ?? true
                 let mask = (obj["flags"] as? NSNumber)?.uint32Value ?? 0
@@ -573,8 +619,10 @@ private final class InputInjector {
             } else if kind == "switch_app" {
                 let reverse = (obj["reverse"] as? Bool) ?? false
                 self.appSwitcher.step(reverse: reverse, autoCommit: false)
+                self.onInputMayMoveCaret?()
             } else if kind == "switch_app_end" {
                 self.appSwitcher.endCycle()
+                self.onInputMayMoveCaret?()
             }
         }
     }
@@ -1261,6 +1309,140 @@ private final class AACAudioEncoder {
     }
 }
 
+// --- Real-Time Remote Caret Tracker (AXBoundsForRange -> MSG_CARET for local IME following) ---
+
+private final class RemoteCaretTracker {
+    private let queue = DispatchQueue(label: "termbridge.desktop.caret", qos: .utility)
+    private var displayBounds: CGRect = CGDisplayBounds(CGMainDisplayID())
+    private var pendingWork: DispatchWorkItem?
+    private var lastSent: (Bool, UInt16, UInt16, UInt16, UInt16)?
+
+    func updateDisplayBounds(_ rect: CGRect) {
+        queue.async { self.displayBounds = rect }
+    }
+
+    func scheduleCheck() {
+        queue.async {
+            self.pendingWork?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                self?.queryAndEmit()
+            }
+            self.pendingWork = item
+            self.queue.asyncAfter(deadline: .now() + 0.055, execute: item)
+        }
+    }
+
+    private func queryAndEmit() {
+        guard AXIsProcessTrusted() else { return }
+        let bounds = self.displayBounds
+        guard bounds.width > 1, bounds.height > 1 else { return }
+
+        guard let front = NSWorkspace.shared.frontmostApplication else {
+            emitIfChanged(valid: false, x: 0, y: 0, w: 0, h: 0)
+            return
+        }
+        let appAX = AXUIElementCreateApplication(front.processIdentifier)
+        AXUIElementSetMessagingTimeout(appAX, 0.08)
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appAX, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let focusedObj = focusedRef,
+              CFGetTypeID(focusedObj) == AXUIElementGetTypeID() else {
+            emitIfChanged(valid: false, x: 0, y: 0, w: 0, h: 0)
+            return
+        }
+        let elem = focusedObj as! AXUIElement
+
+        var caretRect: CGRect?
+
+        // 1. Exact text caret rectangle via AXSelectedTextRange + AXBoundsForRange
+        var rangeRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(elem, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+           let rangeVal = rangeRef {
+            var boundsRef: CFTypeRef?
+            if AXUIElementCopyParameterizedAttributeValue(
+                elem,
+                kAXBoundsForRangeParameterizedAttribute as CFString,
+                rangeVal,
+                &boundsRef
+            ) == .success,
+               let bVal = boundsRef,
+               CFGetTypeID(bVal) == AXValueGetTypeID() {
+                var r = CGRect.zero
+                if AXValueGetValue(bVal as! AXValue, .cgRect, &r),
+                   r.height > 0 && r.height < 200 && r.width < 600,
+                   bounds.intersects(r) {
+                    caretRect = r
+                }
+            }
+        }
+
+        // 2. Fallback: compact focused text field frame (e.g. search bar / chat input < 140pt tall)
+        if caretRect == nil {
+            var roleRef: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(elem, kAXRoleAttribute as CFString, &roleRef)
+            let role = (roleRef as? String) ?? ""
+            let isTextRole = (role == kAXTextFieldRole || role == kAXTextAreaRole || role == kAXComboBoxRole || role == "AXSearchField")
+            if isTextRole {
+                var posRef: CFTypeRef?
+                var sizeRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(elem, kAXPositionAttribute as CFString, &posRef) == .success,
+                   AXUIElementCopyAttributeValue(elem, kAXSizeAttribute as CFString, &sizeRef) == .success,
+                   let pObj = posRef, let sObj = sizeRef,
+                   CFGetTypeID(pObj) == AXValueGetTypeID(),
+                   CFGetTypeID(sObj) == AXValueGetTypeID() {
+                    var p = CGPoint.zero
+                    var s = CGSize.zero
+                    if AXValueGetValue(pObj as! AXValue, .cgPoint, &p),
+                       AXValueGetValue(sObj as! AXValue, .cgSize, &s),
+                       s.height > 8 && s.height <= 140,
+                       bounds.contains(CGPoint(x: p.x + 8, y: p.y + s.height / 2)) {
+                        caretRect = CGRect(x: p.x + min(24, s.width * 0.1), y: p.y + max(0, s.height - 22), width: 2, height: min(22, s.height))
+                    }
+                }
+            }
+        }
+
+        guard let r = caretRect else {
+            emitIfChanged(valid: false, x: 0, y: 0, w: 0, h: 0)
+            return
+        }
+
+        let nx = max(0.0, min(1.0, (r.origin.x - bounds.origin.x) / bounds.width))
+        let ny = max(0.0, min(1.0, (r.origin.y - bounds.origin.y) / bounds.height))
+        let nw = max(0.0, min(1.0, r.width / bounds.width))
+        let nh = max(0.0, min(1.0, r.height / bounds.height))
+        let xi = UInt16((nx * 65535.0).rounded())
+        let yi = UInt16((ny * 65535.0).rounded())
+        let wi = UInt16((nw * 65535.0).rounded())
+        let hi = UInt16((nh * 65535.0).rounded())
+        emitIfChanged(valid: true, x: xi, y: yi, w: wi, h: hi)
+    }
+
+    private func emitIfChanged(valid: Bool, x: UInt16, y: UInt16, w: UInt16, h: UInt16) {
+        if let prev = lastSent {
+            if !valid && !prev.0 { return }
+            if valid && prev.0
+                && abs(Int(x) - Int(prev.1)) < 120
+                && abs(Int(y) - Int(prev.2)) < 120
+                && abs(Int(h) - Int(prev.4)) < 120 {
+                return
+            }
+        }
+        lastSent = (valid, x, y, w, h)
+        var payload = Data(capacity: 9)
+        payload.append(valid ? 1 : 0)
+        var bx = x.bigEndian
+        var by = y.bigEndian
+        var bw = w.bigEndian
+        var bh = h.bigEndian
+        withUnsafeBytes(of: &bx) { payload.append(contentsOf: $0) }
+        withUnsafeBytes(of: &by) { payload.append(contentsOf: $0) }
+        withUnsafeBytes(of: &bw) { payload.append(contentsOf: $0) }
+        withUnsafeBytes(of: &bh) { payload.append(contentsOf: $0) }
+        sendPacket(type: MSG_CARET, payload: payload)
+    }
+}
+
 // --- ScreenCaptureKit Stream Controller ---
 
 private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamDelegate {
@@ -1269,11 +1451,15 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
     private let stateLock = NSLock()
     private let input = InputInjector()
     private let clipboard = HostClipboardBridge()
+    private let caretTracker = RemoteCaretTracker()
 
     override init() {
         super.init()
         input.onRemoteCopyTriggered = { [weak self] in
             self?.clipboard.pollSoonAfterCopy()
+        }
+        input.onInputMayMoveCaret = { [weak self] in
+            self?.caretTracker.scheduleCheck()
         }
     }
 
@@ -1426,6 +1612,7 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
 
             let bounds = CGDisplayBounds(display.displayID)
             input.updateDisplayBounds(bounds)
+            caretTracker.updateDisplayBounds(bounds)
 
             // Display dimensions in points -> scale to target pixel width (always even for H.264)
             let dispW = max(1, Int(display.width))
@@ -1523,7 +1710,9 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
                 "audioSampleRate": AUDIO_SAMPLE_RATE,
                 "audioChannels": AUDIO_CHANNELS,
                 "audioBitrateKbps": Int(AUDIO_BITRATE_BPS / 1000),
+                "caret": true,
             ])
+            caretTracker.scheduleCheck()
         } catch {
             helperLog("SCStream start failed: \(error.localizedDescription)")
             sendJson(type: MSG_STATUS, dict: [

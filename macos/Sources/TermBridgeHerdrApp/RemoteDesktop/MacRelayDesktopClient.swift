@@ -1,3 +1,4 @@
+import CoreGraphics
 import CryptoKit
 import Foundation
 import Security
@@ -331,6 +332,7 @@ enum MacDesktopProtocol {
     static let msgStatus: UInt8 = 0x04
     static let msgClipboard: UInt8 = 0x05
     static let msgAudio: UInt8 = 0x06
+    static let msgCaret: UInt8 = 0x07
 
     static let cmdConfig: UInt8 = 0x10
     static let cmdRequestKeyframe: UInt8 = 0x11
@@ -588,9 +590,23 @@ final class MacRelayDesktopClient {
     private let onStats: (MacDesktopStats) -> Void
     private let onClipboard: (_ kind: UInt8, _ data: Data) -> Void
     private let onAudio: (_ tsMs: UInt64, _ aac: Data) -> Void
+    private let onCaret: (_ rectNorm: CGRect?) -> Void
     private let onPermissionRequired: (_ message: String, _ accessibility: Bool) -> Void
     private let onError: (String) -> Void
     private let onClose: (String) -> Void
+
+    private enum SendQueueItem {
+        case normal(Data)
+        case mouseMove(Data)
+        case mouseScroll(xNorm: Double, yNorm: Double, dx: Int, dy: Int, frame: Data)
+
+        var frameData: Data {
+            switch self {
+            case .normal(let d), .mouseMove(let d): return d
+            case .mouseScroll(_, _, _, _, let d): return d
+            }
+        }
+    }
 
     private let streamId: UInt32 = 1
     private let instanceId = UUID().uuidString
@@ -602,7 +618,7 @@ final class MacRelayDesktopClient {
     private var wsTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
-    private var sendQueue: [Data] = []
+    private var sendQueue: [SendQueueItem] = []
     private var isSending = false
     private var streamOpened = false
     private var closed = false
@@ -620,6 +636,7 @@ final class MacRelayDesktopClient {
         onStats: @escaping (MacDesktopStats) -> Void,
         onClipboard: @escaping (_ kind: UInt8, _ data: Data) -> Void = { _, _ in },
         onAudio: @escaping (_ tsMs: UInt64, _ aac: Data) -> Void = { _, _ in },
+        onCaret: @escaping (_ rectNorm: CGRect?) -> Void = { _ in },
         onPermissionRequired: @escaping (_ message: String, _ accessibility: Bool) -> Void,
         onError: @escaping (String) -> Void,
         onClose: @escaping (String) -> Void
@@ -635,6 +652,7 @@ final class MacRelayDesktopClient {
         self.onStats = onStats
         self.onClipboard = onClipboard
         self.onAudio = onAudio
+        self.onCaret = onCaret
         self.onPermissionRequired = onPermissionRequired
         self.onError = onError
         self.onClose = onClose
@@ -715,14 +733,74 @@ final class MacRelayDesktopClient {
         scrollDx: Int = 0,
         scrollDy: Int = 0
     ) {
-        sendPacket(MacDesktopProtocol.encodeMouse(
+        let pkt = MacDesktopProtocol.encodeMouse(
             action: action,
             xNorm: xNorm,
             yNorm: yNorm,
             buttons: buttons,
             scrollDx: scrollDx,
             scrollDy: scrollDy
-        ))
+        )
+        if action == .move {
+            let frame = MacRelayFrame.encodeStreamData(streamId: streamId, data: pkt)
+            let startWs: URLSessionWebSocketTask? = lock.withLock {
+                guard !closed, streamOpened, let ws = wsTask else { return nil }
+                if case .mouseMove = sendQueue.last {
+                    sendQueue[sendQueue.count - 1] = .mouseMove(frame)
+                } else {
+                    sendQueue.append(.mouseMove(frame))
+                }
+                if isSending { return nil }
+                isSending = true
+                return ws
+            }
+            if let ws = startWs {
+                drainSendQueue(ws: ws)
+            }
+            return
+        }
+        if action == .scroll {
+            let startWs: URLSessionWebSocketTask? = lock.withLock {
+                guard !closed, streamOpened, let ws = wsTask else { return nil }
+                if case .mouseScroll(_, _, let prevDx, let prevDy, _) = sendQueue.last {
+                    let mergedDx = max(-32000, min(32000, prevDx + scrollDx))
+                    let mergedDy = max(-32000, min(32000, prevDy + scrollDy))
+                    let mergedPkt = MacDesktopProtocol.encodeMouse(
+                        action: .scroll,
+                        xNorm: xNorm,
+                        yNorm: yNorm,
+                        buttons: 0,
+                        scrollDx: mergedDx,
+                        scrollDy: mergedDy
+                    )
+                    let mergedFrame = MacRelayFrame.encodeStreamData(streamId: streamId, data: mergedPkt)
+                    sendQueue[sendQueue.count - 1] = .mouseScroll(
+                        xNorm: xNorm,
+                        yNorm: yNorm,
+                        dx: mergedDx,
+                        dy: mergedDy,
+                        frame: mergedFrame
+                    )
+                } else {
+                    let frame = MacRelayFrame.encodeStreamData(streamId: streamId, data: pkt)
+                    sendQueue.append(.mouseScroll(
+                        xNorm: xNorm,
+                        yNorm: yNorm,
+                        dx: scrollDx,
+                        dy: scrollDy,
+                        frame: frame
+                    ))
+                }
+                if isSending { return nil }
+                isSending = true
+                return ws
+            }
+            if let ws = startWs {
+                drainSendQueue(ws: ws)
+            }
+            return
+        }
+        sendPacket(pkt)
     }
 
     func sendText(_ text: String) {
@@ -772,7 +850,7 @@ final class MacRelayDesktopClient {
 
         let startWs: URLSessionWebSocketTask? = lock.withLock {
             guard !closed, streamOpened, let ws = wsTask else { return nil }
-            sendQueue.append(contentsOf: frames)
+            sendQueue.append(contentsOf: frames.map { .normal($0) })
             if isSending { return nil }
             isSending = true
             return ws
@@ -788,7 +866,7 @@ final class MacRelayDesktopClient {
                 isSending = false
                 return nil
             }
-            return sendQueue.removeFirst()
+            return sendQueue.removeFirst().frameData
         }
         guard let frame = next else { return }
         ws.send(.data(frame)) { [weak self] err in
@@ -1047,6 +1125,26 @@ final class MacRelayDesktopClient {
                 let aac = Data(payload.dropFirst(8))
                 if !aac.isEmpty {
                     onAudio(tsMs, aac)
+                }
+
+            case MacDesktopProtocol.msgCaret:
+                guard payload.count >= 9 else { continue }
+                let s = payload.startIndex
+                let valid = payload[s] != 0
+                if !valid {
+                    onCaret(nil)
+                } else {
+                    let x = (UInt16(payload[s + 1]) << 8) | UInt16(payload[s + 2])
+                    let y = (UInt16(payload[s + 3]) << 8) | UInt16(payload[s + 4])
+                    let w = (UInt16(payload[s + 5]) << 8) | UInt16(payload[s + 6])
+                    let h = (UInt16(payload[s + 7]) << 8) | UInt16(payload[s + 8])
+                    let rect = CGRect(
+                        x: Double(x) / 65535.0,
+                        y: Double(y) / 65535.0,
+                        width: Double(w) / 65535.0,
+                        height: Double(h) / 65535.0
+                    )
+                    onCaret(rect)
                 }
 
             case MacDesktopProtocol.msgKeyframe, MacDesktopProtocol.msgDelta:

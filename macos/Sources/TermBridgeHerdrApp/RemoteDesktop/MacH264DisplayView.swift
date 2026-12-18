@@ -448,6 +448,7 @@ final class MacH264DisplayView: NSView, NSTextInputClient {
             if !controlEnabled {
                 releaseRemoteKeys()
                 clearLocalMarkedText()
+                stopScrollCoalescing()
             }
             updateLocalIMELock()
         }
@@ -462,6 +463,9 @@ final class MacH264DisplayView: NSView, NSTextInputClient {
         }
     }
     var remoteSupportsKeyEvents: Bool = false
+    /// Remote text caret rect in top-left normalized coordinates `[0, 1]`, pushed by host `RemoteCaretTracker`
+    /// via `MSG_CARET` so the local native IME candidate popup follows the remote cursor accurately.
+    var remoteCaretNormalized: CGRect?
 
     private let displayLayer = AVSampleBufferDisplayLayer()
     private let decodeQueue = DispatchQueue(label: "dev.termbridge.herdr.mac.h264", qos: .userInteractive)
@@ -474,6 +478,14 @@ final class MacH264DisplayView: NSView, NSTextInputClient {
     private var trackingArea: NSTrackingArea?
     private var windowObservers: [NSObjectProtocol] = []
     private var lastClickWindowPoint: NSPoint?
+    private var lastMouseWindowPoint: NSPoint?
+
+    // 60Hz fractional-preserving scroll coalescer (prevents 120Hz trackpad flooding into TUI/Herdr)
+    private var pendingScrollDx: CGFloat = 0
+    private var pendingScrollDy: CGFloat = 0
+    private var pendingScrollNorm: (Double, Double)?
+    private var scrollFlushTimer: Timer?
+    private var scrollIdleTicks: Int = 0
 
     // Zoom / Pan state (pinch-to-zoom, smart magnify, Option+scroll pan)
     private(set) var zoomScale: CGFloat = 1.0
@@ -513,6 +525,8 @@ final class MacH264DisplayView: NSView, NSTextInputClient {
     override var acceptsFirstResponder: Bool { true }
 
     deinit {
+        scrollFlushTimer?.invalidate()
+        scrollFlushTimer = nil
         for obs in windowObservers {
             NotificationCenter.default.removeObserver(obs)
         }
@@ -723,6 +737,8 @@ final class MacH264DisplayView: NSView, NSTextInputClient {
     }
 
     func reset() {
+        stopScrollCoalescing()
+        remoteCaretNormalized = nil
         decodeQueue.async { [weak self] in
             guard let self else { return }
             self.formatDesc = nil
@@ -755,6 +771,7 @@ final class MacH264DisplayView: NSView, NSTextInputClient {
     }
 
     override func mouseMoved(with event: NSEvent) {
+        lastMouseWindowPoint = event.locationInWindow
         guard controlEnabled else { return }
         let now = CACurrentMediaTime()
         guard now - lastMoveTime >= 0.016 else { return }
@@ -766,6 +783,7 @@ final class MacH264DisplayView: NSView, NSTextInputClient {
 
     override func mouseDown(with event: NSEvent) {
         lastClickWindowPoint = event.locationInWindow
+        lastMouseWindowPoint = event.locationInWindow
         window?.makeFirstResponder(self)
         updateLocalIMELock()
         guard controlEnabled, let (nx, ny) = normalizedPoint(for: event) else { return }
@@ -777,6 +795,7 @@ final class MacH264DisplayView: NSView, NSTextInputClient {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        lastMouseWindowPoint = event.locationInWindow
         guard controlEnabled else { return }
         let now = CACurrentMediaTime()
         guard now - lastMoveTime >= 0.016 else { return }
@@ -817,6 +836,7 @@ final class MacH264DisplayView: NSView, NSTextInputClient {
     }
 
     override func scrollWheel(with event: NSEvent) {
+        lastMouseWindowPoint = event.locationInWindow
         // When zoomed in, Option + two-finger scroll pans the local zoomed viewport
         let optHeld = event.modifierFlags.contains(.option) || MacRemoteInputTap.shared.isOptionHeld
         if zoomScale > 1.01 && optHeld {
@@ -828,11 +848,68 @@ final class MacH264DisplayView: NSView, NSTextInputClient {
         }
         guard controlEnabled, let (nx, ny) = normalizedPoint(for: event) else { return }
         let scale: CGFloat = event.hasPreciseScrollingDeltas ? 1.5 : 16.0
-        let dx = Int((event.scrollingDeltaX * scale).rounded())
-        let dy = Int((event.scrollingDeltaY * scale).rounded())
-        if dx != 0 || dy != 0 {
-            onMouseEvent?(.scroll, nx, ny, 0, dx, dy)
+        pendingScrollDx += event.scrollingDeltaX * scale
+        pendingScrollDy += event.scrollingDeltaY * scale
+        pendingScrollNorm = (nx, ny)
+        scrollIdleTicks = 0
+
+        let isEnding = (event.phase == .ended || event.phase == .cancelled || event.momentumPhase == .ended)
+        if isEnding {
+            flushPendingScroll(clearRemainder: true)
+            stopScrollCoalescing()
+            return
         }
+
+        if scrollFlushTimer == nil {
+            // Flush immediately on the very first tick for 0ms start latency, then coalesce at 60Hz (16ms)
+            flushPendingScroll(clearRemainder: false)
+            let timer = Timer.scheduledTimer(withTimeInterval: 0.016, repeats: true) { [weak self] _ in
+                self?.onScrollFlushTick()
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            scrollFlushTimer = timer
+        }
+    }
+
+    private func onScrollFlushTick() {
+        if !flushPendingScroll(clearRemainder: false) {
+            scrollIdleTicks += 1
+            if scrollIdleTicks >= 3 {
+                stopScrollCoalescing()
+            }
+        } else {
+            scrollIdleTicks = 0
+        }
+    }
+
+    @discardableResult
+    private func flushPendingScroll(clearRemainder: Bool) -> Bool {
+        guard controlEnabled, let (nx, ny) = pendingScrollNorm else { return false }
+        let sendDx: Int
+        let sendDy: Int
+        if clearRemainder {
+            sendDx = Int(pendingScrollDx.rounded())
+            sendDy = Int(pendingScrollDy.rounded())
+            pendingScrollDx = 0
+            pendingScrollDy = 0
+        } else {
+            sendDx = Int(pendingScrollDx.rounded(.towardZero))
+            sendDy = Int(pendingScrollDy.rounded(.towardZero))
+            pendingScrollDx -= CGFloat(sendDx)
+            pendingScrollDy -= CGFloat(sendDy)
+        }
+        guard sendDx != 0 || sendDy != 0 else { return false }
+        onMouseEvent?(.scroll, nx, ny, 0, sendDx, sendDy)
+        return true
+    }
+
+    private func stopScrollCoalescing() {
+        scrollFlushTimer?.invalidate()
+        scrollFlushTimer = nil
+        pendingScrollDx = 0
+        pendingScrollDy = 0
+        pendingScrollNorm = nil
+        scrollIdleTicks = 0
     }
 
     // MARK: - Trackpad Pinch Zoom & 3/4-Finger Native macOS Gestures
@@ -1268,7 +1345,30 @@ final class MacH264DisplayView: NSView, NSTextInputClient {
 
     func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
         guard let win = window else { return .zero }
-        let anchorInWindow = lastClickWindowPoint ?? NSPoint(x: bounds.midX, y: 60)
+        // 1. Prefer live remote text caret coordinates pushed via MSG_CARET (zoom & pan aware!)
+        if let caret = remoteCaretNormalized {
+            let f = displayLayer.frame
+            if f.width > 1 && f.height > 1 {
+                let viewX = f.minX + caret.origin.x * f.width
+                let caretH = max(16.0, min(64.0, caret.height * f.height))
+                // Host coordinates are top-left normalized; AppKit view origin is bottom-left.
+                let viewTopY = f.maxY - caret.origin.y * f.height
+                let viewBottomY = viewTopY - caretH
+                let clampedX = min(bounds.maxX - 12, max(bounds.minX + 12, viewX))
+                let clampedY = min(bounds.maxY - 24, max(bounds.minY + 12, viewBottomY))
+                let caretInView = NSRect(
+                    x: clampedX,
+                    y: clampedY,
+                    width: max(1.0, caret.width * f.width),
+                    height: caretH
+                )
+                let caretInWin = convert(caretInView, to: nil)
+                return win.convertToScreen(caretInWin)
+            }
+        }
+        // 2. Fallback for TUI terminals (like Herdr) or apps without AXBoundsForRange:
+        // anchor near the last click or cursor position inside the remote desktop canvas.
+        let anchorInWindow = lastClickWindowPoint ?? lastMouseWindowPoint ?? NSPoint(x: bounds.midX, y: 60)
         let localRect = NSRect(x: anchorInWindow.x, y: anchorInWindow.y, width: 1, height: 18)
         return win.convertToScreen(localRect)
     }
