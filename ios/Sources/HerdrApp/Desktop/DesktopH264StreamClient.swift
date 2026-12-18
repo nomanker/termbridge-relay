@@ -7,6 +7,7 @@ final class DesktopH264StreamClient {
     private let hostId: String
     private let onHello: (DesktopH264Hello) -> Void
     private let onFrame: (_ isKey: Bool, _ tsMs: UInt64, _ annexB: Data) -> Void
+    private let onAudio: (_ tsMs: UInt64, _ aac: Data) -> Void
     private let onStats: (DesktopH264Stats) -> Void
     private let onPermissionRequired: (_ message: String, _ accessibility: Bool) -> Void
     private let onUnsupported: (String) -> Void
@@ -17,13 +18,16 @@ final class DesktopH264StreamClient {
     private var deframer = DesktopH264PacketDeframer()
     private let deframerLock = NSLock()
     private var initialPreset: (preset: String, maxWidth: Int, fps: Int, bitrateKbps: Int)?
+    private var initialAudio: Bool
 
     init(
         config: PairingConfig,
         hostId: String,
         initialPreset: (preset: String, maxWidth: Int, fps: Int, bitrateKbps: Int)? = nil,
+        initialAudio: Bool = true,
         onHello: @escaping (DesktopH264Hello) -> Void,
         onFrame: @escaping (_ isKey: Bool, _ tsMs: UInt64, _ annexB: Data) -> Void,
+        onAudio: @escaping (_ tsMs: UInt64, _ aac: Data) -> Void = { _, _ in },
         onStats: @escaping (DesktopH264Stats) -> Void,
         onPermissionRequired: @escaping (_ message: String, _ accessibility: Bool) -> Void,
         onUnsupported: @escaping (String) -> Void,
@@ -33,8 +37,10 @@ final class DesktopH264StreamClient {
         self.config = config
         self.hostId = hostId
         self.initialPreset = initialPreset
+        self.initialAudio = initialAudio
         self.onHello = onHello
         self.onFrame = onFrame
+        self.onAudio = onAudio
         self.onStats = onStats
         self.onPermissionRequired = onPermissionRequired
         self.onUnsupported = onUnsupported
@@ -50,7 +56,13 @@ final class DesktopH264StreamClient {
             onOpen: { [weak self] in
                 guard let self else { return }
                 if let p = self.initialPreset {
-                    self.sendConfig(preset: p.preset, maxWidth: p.maxWidth, fps: p.fps, bitrateKbps: p.bitrateKbps)
+                    self.sendConfig(
+                        preset: p.preset,
+                        maxWidth: p.maxWidth,
+                        fps: p.fps,
+                        bitrateKbps: p.bitrateKbps,
+                        audio: self.initialAudio
+                    )
                 }
             },
             onData: { [weak self] chunk in
@@ -79,8 +91,12 @@ final class DesktopH264StreamClient {
         t?.close(reason: "closed")
     }
 
-    func sendConfig(preset: String, maxWidth: Int, fps: Int, bitrateKbps: Int) {
-        tunnel?.send(DesktopH264Protocol.encodeConfig(preset: preset, maxWidth: maxWidth, fps: fps, bitrateKbps: bitrateKbps))
+    func sendConfig(preset: String, maxWidth: Int, fps: Int, bitrateKbps: Int, audio: Bool? = nil) {
+        tunnel?.send(DesktopH264Protocol.encodeConfig(preset: preset, maxWidth: maxWidth, fps: fps, bitrateKbps: bitrateKbps, audio: audio))
+    }
+
+    func sendAudioEnabled(_ enabled: Bool) {
+        tunnel?.send(DesktopH264Protocol.encodeAudioToggle(enabled))
     }
 
     func sendRequestKeyframe() {
@@ -143,6 +159,18 @@ final class DesktopH264StreamClient {
                 let tsMs = UInt64(bigEndian: tsBig)
                 let annexB = Data(payload.dropFirst(8))
                 onFrame(type == DesktopH264Protocol.msgKeyframe, tsMs, annexB)
+
+            case DesktopH264Protocol.msgAudio:
+                guard payload.count > 8 else { continue }
+                var tsBig: UInt64 = 0
+                _ = withUnsafeMutableBytes(of: &tsBig) { dst in
+                    payload.copyBytes(to: dst, from: payload.startIndex..<payload.index(payload.startIndex, offsetBy: 8))
+                }
+                let tsMs = UInt64(bigEndian: tsBig)
+                let aac = Data(payload.dropFirst(8))
+                if !aac.isEmpty {
+                    onAudio(tsMs, aac)
+                }
 
             case DesktopH264Protocol.msgStatus:
                 guard let json = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],

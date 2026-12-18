@@ -298,6 +298,9 @@ struct MacDesktopHello {
     let accessibility: Bool
     let keyEvents: Bool
     let clipboard: Bool
+    let audio: Bool
+    let audioSampleRate: Int
+    let audioChannels: Int
 }
 
 struct MacDesktopStats {
@@ -327,6 +330,7 @@ enum MacDesktopProtocol {
     static let msgDelta: UInt8 = 0x03
     static let msgStatus: UInt8 = 0x04
     static let msgClipboard: UInt8 = 0x05
+    static let msgAudio: UInt8 = 0x06
 
     static let cmdConfig: UInt8 = 0x10
     static let cmdRequestKeyframe: UInt8 = 0x11
@@ -352,7 +356,8 @@ enum MacDesktopProtocol {
         maxWidth: Int,
         fps: Int,
         bitrateKbps: Int,
-        clipboardSync: Bool? = nil
+        clipboardSync: Bool? = nil,
+        audio: Bool? = nil
     ) -> Data {
         var obj: [String: Any] = [
             "preset": preset,
@@ -363,7 +368,15 @@ enum MacDesktopProtocol {
         if let clipboardSync {
             obj["clipboardSync"] = clipboardSync
         }
+        if let audio {
+            obj["audio"] = audio
+        }
         let payload = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
+        return encodePacket(type: cmdConfig, payload: payload)
+    }
+
+    static func encodeAudioToggle(_ enabled: Bool) -> Data {
+        let payload = (try? JSONSerialization.data(withJSONObject: ["audio": enabled])) ?? Data()
         return encodePacket(type: cmdConfig, payload: payload)
     }
 
@@ -568,11 +581,13 @@ final class MacRelayDesktopClient {
     private let hostID: String
     private let initialPreset: (preset: String, maxWidth: Int, fps: Int, bitrateKbps: Int)
     private let initialClipboardSync: Bool
+    private let initialAudio: Bool
 
     private let onHello: (MacDesktopHello) -> Void
     private let onFrame: (_ isKey: Bool, _ tsMs: UInt64, _ annexB: Data) -> Void
     private let onStats: (MacDesktopStats) -> Void
     private let onClipboard: (_ kind: UInt8, _ data: Data) -> Void
+    private let onAudio: (_ tsMs: UInt64, _ aac: Data) -> Void
     private let onPermissionRequired: (_ message: String, _ accessibility: Bool) -> Void
     private let onError: (String) -> Void
     private let onClose: (String) -> Void
@@ -599,10 +614,12 @@ final class MacRelayDesktopClient {
         hostID: String,
         initialPreset: (preset: String, maxWidth: Int, fps: Int, bitrateKbps: Int),
         initialClipboardSync: Bool = true,
+        initialAudio: Bool = true,
         onHello: @escaping (MacDesktopHello) -> Void,
         onFrame: @escaping (_ isKey: Bool, _ tsMs: UInt64, _ annexB: Data) -> Void,
         onStats: @escaping (MacDesktopStats) -> Void,
         onClipboard: @escaping (_ kind: UInt8, _ data: Data) -> Void = { _, _ in },
+        onAudio: @escaping (_ tsMs: UInt64, _ aac: Data) -> Void = { _, _ in },
         onPermissionRequired: @escaping (_ message: String, _ accessibility: Bool) -> Void,
         onError: @escaping (String) -> Void,
         onClose: @escaping (String) -> Void
@@ -612,10 +629,12 @@ final class MacRelayDesktopClient {
         self.hostID = hostID
         self.initialPreset = initialPreset
         self.initialClipboardSync = initialClipboardSync
+        self.initialAudio = initialAudio
         self.onHello = onHello
         self.onFrame = onFrame
         self.onStats = onStats
         self.onClipboard = onClipboard
+        self.onAudio = onAudio
         self.onPermissionRequired = onPermissionRequired
         self.onError = onError
         self.onClose = onClose
@@ -653,14 +672,26 @@ final class MacRelayDesktopClient {
         onClose(reason)
     }
 
-    func sendConfig(preset: String, maxWidth: Int, fps: Int, bitrateKbps: Int, clipboardSync: Bool? = nil) {
+    func sendConfig(
+        preset: String,
+        maxWidth: Int,
+        fps: Int,
+        bitrateKbps: Int,
+        clipboardSync: Bool? = nil,
+        audio: Bool? = nil
+    ) {
         sendPacket(MacDesktopProtocol.encodeConfig(
             preset: preset,
             maxWidth: maxWidth,
             fps: fps,
             bitrateKbps: bitrateKbps,
-            clipboardSync: clipboardSync
+            clipboardSync: clipboardSync,
+            audio: audio
         ))
+    }
+
+    func sendAudioEnabled(_ enabled: Bool) {
+        sendPacket(MacDesktopProtocol.encodeAudioToggle(enabled))
     }
 
     func sendClipboardSyncEnabled(_ enabled: Bool) {
@@ -915,7 +946,8 @@ final class MacRelayDesktopClient {
                 maxWidth: initialPreset.maxWidth,
                 fps: initialPreset.fps,
                 bitrateKbps: initialPreset.bitrateKbps,
-                clipboardSync: initialClipboardSync
+                clipboardSync: initialClipboardSync,
+                audio: initialAudio
             )
 
         case MacRelayFrame.typeStreamData:
@@ -989,7 +1021,10 @@ final class MacRelayDesktopClient {
                         preset: (j["preset"] as? String) ?? "hd",
                         accessibility: (j["accessibility"] as? Bool) ?? true,
                         keyEvents: (j["keyEvents"] as? Bool) ?? false,
-                        clipboard: (j["clipboard"] as? Bool) ?? false
+                        clipboard: (j["clipboard"] as? Bool) ?? false,
+                        audio: (j["audio"] as? Bool) ?? false,
+                        audioSampleRate: (j["audioSampleRate"] as? NSNumber)?.intValue ?? 48_000,
+                        audioChannels: (j["audioChannels"] as? NSNumber)?.intValue ?? 1
                     )
                     onHello(hello)
                 }
@@ -1000,6 +1035,18 @@ final class MacRelayDesktopClient {
                 let body = Data(payload.dropFirst())
                 if !body.isEmpty {
                     onClipboard(kind, body)
+                }
+
+            case MacDesktopProtocol.msgAudio:
+                guard payload.count > 8 else { continue }
+                var tsBig: UInt64 = 0
+                _ = withUnsafeMutableBytes(of: &tsBig) { dst in
+                    payload.copyBytes(to: dst, from: payload.startIndex..<payload.index(payload.startIndex, offsetBy: 8))
+                }
+                let tsMs = UInt64(bigEndian: tsBig)
+                let aac = Data(payload.dropFirst(8))
+                if !aac.isEmpty {
+                    onAudio(tsMs, aac)
                 }
 
             case MacDesktopProtocol.msgKeyframe, MacDesktopProtocol.msgDelta:

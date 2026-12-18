@@ -10,6 +10,9 @@ public struct DesktopH264Hello: Equatable, Sendable {
     public let preset: String
     public let screenPermission: Bool
     public let accessibility: Bool
+    public let audio: Bool
+    public let audioSampleRate: Int
+    public let audioChannels: Int
 
     public init(
         width: Int,
@@ -20,7 +23,10 @@ public struct DesktopH264Hello: Equatable, Sendable {
         bitrateKbps: Int,
         preset: String,
         screenPermission: Bool,
-        accessibility: Bool
+        accessibility: Bool,
+        audio: Bool = false,
+        audioSampleRate: Int = 48_000,
+        audioChannels: Int = 1
     ) {
         self.width = width
         self.height = height
@@ -31,6 +37,9 @@ public struct DesktopH264Hello: Equatable, Sendable {
         self.preset = preset
         self.screenPermission = screenPermission
         self.accessibility = accessibility
+        self.audio = audio
+        self.audioSampleRate = audioSampleRate
+        self.audioChannels = audioChannels
     }
 }
 
@@ -80,6 +89,7 @@ public enum DesktopH264Protocol {
     public static let msgKeyframe: UInt8 = 0x02
     public static let msgDelta: UInt8 = 0x03
     public static let msgStatus: UInt8 = 0x04
+    public static let msgAudio: UInt8 = 0x06
 
     public static let cmdConfig: UInt8 = 0x10
     public static let cmdRequestKeyframe: UInt8 = 0x11
@@ -127,14 +137,28 @@ public enum DesktopH264Protocol {
         return encodePacket(type: cmdMouse, payload: payload)
     }
 
-    public static func encodeConfig(preset: String, maxWidth: Int, fps: Int, bitrateKbps: Int) -> Data {
-        let obj: [String: Any] = [
+    public static func encodeConfig(
+        preset: String,
+        maxWidth: Int,
+        fps: Int,
+        bitrateKbps: Int,
+        audio: Bool? = nil
+    ) -> Data {
+        var obj: [String: Any] = [
             "preset": preset,
             "maxWidth": maxWidth,
             "fps": fps,
             "bitrateKbps": bitrateKbps,
         ]
+        if let audio {
+            obj["audio"] = audio
+        }
         let payload = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
+        return encodePacket(type: cmdConfig, payload: payload)
+    }
+
+    public static func encodeAudioToggle(_ enabled: Bool) -> Data {
+        let payload = (try? JSONSerialization.data(withJSONObject: ["audio": enabled])) ?? Data()
         return encodePacket(type: cmdConfig, payload: payload)
     }
 
@@ -165,7 +189,10 @@ public enum DesktopH264Protocol {
             bitrateKbps: (j["bitrateKbps"] as? NSNumber)?.intValue ?? 1000,
             preset: (j["preset"] as? String) ?? "smooth",
             screenPermission: (j["screenPermission"] as? Bool) ?? true,
-            accessibility: (j["accessibility"] as? Bool) ?? true
+            accessibility: (j["accessibility"] as? Bool) ?? true,
+            audio: (j["audio"] as? Bool) ?? false,
+            audioSampleRate: (j["audioSampleRate"] as? NSNumber)?.intValue ?? 48_000,
+            audioChannels: (j["audioChannels"] as? NSNumber)?.intValue ?? 1
         )
     }
 

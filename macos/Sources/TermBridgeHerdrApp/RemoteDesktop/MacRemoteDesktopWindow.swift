@@ -306,6 +306,7 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
     @Published var controlEnabled: Bool = true
     @Published var clipboardSyncEnabled: Bool = true
     @Published var remoteSupportsClipboard: Bool = false
+    @Published var audioEnabled: Bool = true
     @Published var inputMode: MacDesktopInputMode = .local
     @Published var remoteSupportsKeyEvents: Bool = false
     @Published var composingText: String? = nil
@@ -329,6 +330,7 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
     }
 
     private var client: MacRelayDesktopClient?
+    private let audioPlayer = MacDesktopAudioPlayer()
     private lazy var clipboardSync = MacViewerClipboardSync { [weak self] kind, data in
         guard let self, self.controlEnabled, self.clipboardSyncEnabled, self.remoteSupportsClipboard else { return }
         self.client?.sendClipboard(kind: kind, data: data)
@@ -370,6 +372,7 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
         localAxPollTimer?.invalidate()
         localAxPollTimer = nil
         clipboardSync.stop()
+        audioPlayer.stop()
         client?.close(reason: "window closed")
         client = nil
     }
@@ -408,8 +411,16 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
         guard MAC_DESKTOP_PRESETS.indices.contains(idx) else { return }
         presetIndex = idx
         let p = MAC_DESKTOP_PRESETS[idx]
-        client?.sendConfig(preset: p.id, maxWidth: p.maxWidth, fps: p.fps, bitrateKbps: p.bitrateKbps)
+        client?.sendConfig(preset: p.id, maxWidth: p.maxWidth, fps: p.fps, bitrateKbps: p.bitrateKbps, audio: audioEnabled)
         statusText = "切换画质: \(p.label)..."
+    }
+
+    func toggleAudio() {
+        audioEnabled.toggle()
+        client?.sendAudioEnabled(audioEnabled)
+        if !audioEnabled {
+            audioPlayer.stop()
+        }
     }
 
     func toggleControl() {
@@ -547,6 +558,7 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
             hostID: host.hostID,
             initialPreset: (p.id, p.maxWidth, p.fps, p.bitrateKbps),
             initialClipboardSync: controlEnabled && clipboardSyncEnabled,
+            initialAudio: audioEnabled,
             onHello: { [weak self] hello in
                 Task { @MainActor [weak self] in
                     guard let self, !self.stopped else { return }
@@ -558,6 +570,11 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
                     self.displayView?.remoteSupportsKeyEvents = hello.keyEvents
                     let clipActive = self.controlEnabled && self.clipboardSyncEnabled && hello.clipboard
                     self.clipboardSync.setEnabled(clipActive, pushCurrentNow: clipActive)
+                    if hello.audio && self.audioEnabled {
+                        self.audioPlayer.start(sampleRate: hello.audioSampleRate, channels: hello.audioChannels)
+                    } else {
+                        self.audioPlayer.stop()
+                    }
                     self.focusCanvasIfAppropriate()
                     if !self.firstFrameRendered {
                         self.statusText = "H.264 \(hello.width)×\(hello.height) 等待首帧..."
@@ -586,6 +603,10 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
                     guard let self, !self.stopped else { return }
                     self.clipboardSync.applyFromRemote(kind: kind, data: data)
                 }
+            },
+            onAudio: { [weak self] _, aac in
+                guard let self else { return }
+                self.audioPlayer.enqueue(aacData: aac)
             },
             onPermissionRequired: { [weak self] msg, ax in
                 Task { @MainActor [weak self] in
@@ -827,6 +848,18 @@ private struct MacRemoteDesktopView: View {
             .help(vm.clipboardSyncEnabled
                 ? "剪贴板双向互通已开启（支持文字与图片；自动跳过密码管理器敏感项，点击可暂停）"
                 : "剪贴板双向互通已关闭（点击开启）")
+
+            Button {
+                vm.toggleAudio()
+            } label: {
+                Image(systemName: vm.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash")
+            }
+            .buttonStyle(.bordered)
+            .tint(vm.audioEnabled ? .indigo : nil)
+            .controlSize(.small)
+            .help(vm.audioEnabled
+                ? "远端声音已开启（AAC 32kbps ≈ 4 KB/s，静音时 0 KB/s，点击静音）"
+                : "远端声音已静音（点击开启）")
 
             Menu("快捷键") {
                 Button("切换远端输入法") { vm.switchRemoteIME() }

@@ -17,6 +17,9 @@ data class DesktopHelloInfo(
     val fps: Int,
     val bitrateKbps: Int,
     val accessibility: Boolean,
+    val audio: Boolean = false,
+    val audioSampleRate: Int = 48_000,
+    val audioChannels: Int = 1,
 )
 
 data class DesktopStatsInfo(
@@ -38,8 +41,10 @@ data class DesktopStatsInfo(
 class DesktopH264StreamClient(
     config: PairingConfig,
     hostId: String,
+    private val onOpen: () -> Unit = {},
     private val onHello: (DesktopHelloInfo) -> Unit,
     private val onVideoFrame: (isKey: Boolean, tsMs: Long, annexB: ByteArray) -> Unit,
+    private val onAudioFrame: (tsMs: Long, aacFrame: ByteArray) -> Unit = { _, _ -> },
     private val onStats: (DesktopStatsInfo) -> Unit,
     private val onPermissionRequired: (String) -> Unit,
     private val onUnsupportedFallback: (String) -> Unit,
@@ -51,6 +56,7 @@ class DesktopH264StreamClient(
         private const val MSG_KEYFRAME: Int = 0x02
         private const val MSG_DELTA: Int = 0x03
         private const val MSG_STATUS: Int = 0x04
+        private const val MSG_AUDIO: Int = 0x06
 
         private const val CMD_CONFIG: Byte = 0x10
         private const val CMD_REQ_KEYFRAME: Byte = 0x11
@@ -77,7 +83,7 @@ class DesktopH264StreamClient(
         config = config,
         hostId = hostId,
         target = "desktop",
-        onOpen = { /* wait for Helper HELLO */ },
+        onOpen = { onOpen() },
         onData = { chunk -> ingestBytes(chunk) },
         onError = { reason ->
             if (reason.contains("unsupported tunnel target", ignoreCase = true) ||
@@ -95,13 +101,20 @@ class DesktopH264StreamClient(
 
     fun close() = tunnel.close()
 
-    fun sendConfig(preset: String, maxWidth: Int, fps: Int, bitrateKbps: Int) {
+    fun sendConfig(preset: String, maxWidth: Int, fps: Int, bitrateKbps: Int, audio: Boolean? = null) {
         val json = JSONObject()
             .put("preset", preset)
             .put("maxWidth", maxWidth)
             .put("fps", fps)
             .put("bitrateKbps", bitrateKbps)
-            .toString()
+        if (audio != null) {
+            json.put("audio", audio)
+        }
+        sendFramed(CMD_CONFIG, json.toString().toByteArray(StandardCharsets.UTF_8))
+    }
+
+    fun sendAudioEnabled(enabled: Boolean) {
+        val json = JSONObject().put("audio", enabled).toString()
         sendFramed(CMD_CONFIG, json.toByteArray(StandardCharsets.UTF_8))
     }
 
@@ -203,6 +216,9 @@ class DesktopH264StreamClient(
                         fps = obj.optInt("fps", 30),
                         bitrateKbps = obj.optInt("bitrateKbps", 1000),
                         accessibility = obj.optBoolean("accessibility", true),
+                        audio = obj.optBoolean("audio", false),
+                        audioSampleRate = obj.optInt("audioSampleRate", 48_000),
+                        audioChannels = obj.optInt("audioChannels", 1),
                     )
                 )
             }
@@ -212,6 +228,13 @@ class DesktopH264StreamClient(
                 val tsMs = ByteBuffer.wrap(data, offset, 8).order(ByteOrder.BIG_ENDIAN).long
                 val annexB = data.copyOfRange(offset + 8, offset + length)
                 onVideoFrame(msgType == MSG_KEYFRAME, tsMs, annexB)
+            }
+
+            MSG_AUDIO -> {
+                if (length <= 8) return
+                val tsMs = ByteBuffer.wrap(data, offset, 8).order(ByteOrder.BIG_ENDIAN).long
+                val aac = data.copyOfRange(offset + 8, offset + length)
+                onAudioFrame(tsMs, aac)
             }
 
             MSG_STATUS -> {

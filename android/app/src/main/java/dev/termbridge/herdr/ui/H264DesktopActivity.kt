@@ -40,6 +40,7 @@ import androidx.core.view.WindowInsetsCompat
 import dev.termbridge.herdr.data.AppDiagnostics
 import dev.termbridge.herdr.data.PairingConfig
 import dev.termbridge.herdr.data.PairingStore
+import dev.termbridge.herdr.desktop.AacAudioPlayer
 import dev.termbridge.herdr.desktop.DesktopH264StreamClient
 import dev.termbridge.herdr.desktop.H264TextureDecoder
 
@@ -114,6 +115,7 @@ class H264DesktopActivity : Activity(), TextureView.SurfaceTextureListener {
     private lateinit var statusDotView: View
     private lateinit var statusSubView: TextView
     private lateinit var presetBtn: TextView
+    private lateinit var audioBtn: TextView
     private lateinit var dragModeBtn: TextView
     private lateinit var keyboardBtn: TextView
     private lateinit var keyboardBar: LinearLayout
@@ -126,9 +128,11 @@ class H264DesktopActivity : Activity(), TextureView.SurfaceTextureListener {
 
     private var streamClient: DesktopH264StreamClient? = null
     private var decoder: H264TextureDecoder? = null
+    private var audioPlayer: AacAudioPlayer? = null
     private var renderSurface: Surface? = null
 
     private var presetIndex = 1 // default "smooth" (1280px, 30fps, ~1000kbps)
+    private var audioEnabled = true
     private var dragMouseMode = false
     private var accessibilityGranted = true
     private var hasFallbackTriggered = false
@@ -185,6 +189,8 @@ class H264DesktopActivity : Activity(), TextureView.SurfaceTextureListener {
         streamClient = null
         decoder?.close()
         decoder = null
+        audioPlayer?.stop()
+        audioPlayer = null
         renderSurface?.release()
         renderSurface = null
         super.onDestroy()
@@ -223,6 +229,8 @@ class H264DesktopActivity : Activity(), TextureView.SurfaceTextureListener {
         firstFrameRendered = false
         streamClient?.close()
         decoder?.close()
+        audioPlayer?.stop()
+        audioPlayer = AacAudioPlayer()
 
         showOverlay("正在建立 H.264 硬件实时流...", showSpinner = true, showButtons = false)
         setStatus(amberColor, "H.264 连接中...")
@@ -253,6 +261,10 @@ class H264DesktopActivity : Activity(), TextureView.SurfaceTextureListener {
         val client = DesktopH264StreamClient(
             config = config,
             hostId = hostId,
+            onOpen = {
+                val p = H264_PRESETS[presetIndex]
+                streamClient?.sendConfig(p.id, p.maxWidth, p.fps, p.bitrateKbps, audio = audioEnabled)
+            },
             onHello = { hello ->
                 mainHandler.post {
                     videoWidth = hello.width
@@ -260,9 +272,14 @@ class H264DesktopActivity : Activity(), TextureView.SurfaceTextureListener {
                     accessibilityGranted = hello.accessibility
                     applyTransform()
                     dec.configureSize(hello.width, hello.height)
+                    if (hello.audio && audioEnabled) {
+                        audioPlayer?.start(hello.audioSampleRate, hello.audioChannels)
+                    } else {
+                        audioPlayer?.stop()
+                    }
                     AppDiagnostics.info(
                         "H264",
-                        "hello ${hello.width}x${hello.height} fps=${hello.fps} br=${hello.bitrateKbps}k ax=${hello.accessibility}",
+                        "hello ${hello.width}x${hello.height} fps=${hello.fps} br=${hello.bitrateKbps}k ax=${hello.accessibility} audio=${hello.audio}",
                     )
                     if (!hello.accessibility) {
                         Toast.makeText(
@@ -275,6 +292,11 @@ class H264DesktopActivity : Activity(), TextureView.SurfaceTextureListener {
             },
             onVideoFrame = { isKey, tsMs, annexB ->
                 dec.submitFrame(isKey, tsMs, annexB)
+            },
+            onAudioFrame = { _, aac ->
+                if (audioEnabled) {
+                    audioPlayer?.submit(aac)
+                }
             },
             onStats = { st ->
                 mainHandler.post {
@@ -328,6 +350,7 @@ class H264DesktopActivity : Activity(), TextureView.SurfaceTextureListener {
         hasFallbackTriggered = true
         streamClient?.close()
         decoder?.close()
+        audioPlayer?.stop()
         startActivity(RemoteDesktopActivity.createIntent(this, config.id, hostId, hostName))
         finish()
     }
@@ -336,8 +359,20 @@ class H264DesktopActivity : Activity(), TextureView.SurfaceTextureListener {
         presetIndex = (presetIndex + 1) % H264_PRESETS.size
         val p = H264_PRESETS[presetIndex]
         presetBtn.text = p.label
-        streamClient?.sendConfig(p.id, p.maxWidth, p.fps, p.bitrateKbps)
+        streamClient?.sendConfig(p.id, p.maxWidth, p.fps, p.bitrateKbps, audio = audioEnabled)
         Toast.makeText(this, "已切换「${p.label}」(${p.maxWidth}p · ${p.bitrateKbps}kbps)", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun toggleAudio() {
+        audioEnabled = !audioEnabled
+        audioBtn.text = if (audioEnabled) "声音" else "静音"
+        audioBtn.background = pillDrawable(if (audioEnabled) Color.parseColor("#1F3A5F") else elevatedColor)
+        streamClient?.sendAudioEnabled(audioEnabled)
+        if (!audioEnabled) {
+            audioPlayer?.stop()
+        } else {
+            audioPlayer?.start(48_000, 1)
+        }
     }
 
     // --- Viewport Matrix & Touch Coordinate Mapping ---
@@ -630,6 +665,15 @@ class H264DesktopActivity : Activity(), TextureView.SurfaceTextureListener {
             }
         }
         topBar.addView(presetBtn)
+
+        audioBtn = makeTopAction(if (audioEnabled) "声音" else "静音", fill = Color.parseColor("#1F3A5F")) {
+            toggleAudio()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(5)
+            }
+        }
+        topBar.addView(audioBtn)
 
         dragModeBtn = makeTopAction("点按") {
             dragMouseMode = !dragMouseMode

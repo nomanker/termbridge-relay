@@ -195,6 +195,10 @@ struct H264DesktopView: View {
                 vm.cyclePreset()
             }
 
+            hudPill(vm.audioEnabled ? "声音" : "静音", active: vm.audioEnabled) {
+                vm.toggleAudio()
+            }
+
             hudPill(vm.dragMouseMode ? "拖曳" : "点按", active: vm.dragMouseMode) {
                 vm.dragMouseMode.toggle()
             }
@@ -296,6 +300,7 @@ final class H264DesktopViewModel: ObservableObject {
     private let onUnsupported: () -> Void
 
     @Published var presetIndex: Int = 1 // smooth default
+    @Published var audioEnabled: Bool = true
     @Published var dragMouseMode: Bool = false
     @Published var resetZoomTrigger: Int = 0
     @Published var statusColor: Color = HerdrColors.amber
@@ -309,6 +314,7 @@ final class H264DesktopViewModel: ObservableObject {
 
     weak var displayView: H264DisplayView?
     private var client: DesktopH264StreamClient?
+    private let audioPlayer = DesktopAudioPlayer()
     private var firstFrameRendered = false
     private var stopped = false
 
@@ -330,6 +336,7 @@ final class H264DesktopViewModel: ObservableObject {
 
     func stop() {
         stopped = true
+        audioPlayer.stop()
         client?.close()
         client = nil
     }
@@ -337,8 +344,16 @@ final class H264DesktopViewModel: ObservableObject {
     func cyclePreset() {
         presetIndex = (presetIndex + 1) % H264_PRESETS.count
         let p = H264_PRESETS[presetIndex]
-        client?.sendConfig(preset: p.id, maxWidth: p.maxWidth, fps: p.fps, bitrateKbps: p.bitrateKbps)
+        client?.sendConfig(preset: p.id, maxWidth: p.maxWidth, fps: p.fps, bitrateKbps: p.bitrateKbps, audio: audioEnabled)
         statusSubtitle = "切换画质: \(p.label)..."
+    }
+
+    func toggleAudio() {
+        audioEnabled.toggle()
+        client?.sendAudioEnabled(audioEnabled)
+        if !audioEnabled {
+            audioPlayer.stop()
+        }
     }
 
     func sendMouse(
@@ -379,12 +394,18 @@ final class H264DesktopViewModel: ObservableObject {
             config: config,
             hostId: hostId,
             initialPreset: (p.id, p.maxWidth, p.fps, p.bitrateKbps),
+            initialAudio: audioEnabled,
             onHello: { [weak self] hello in
                 Task { @MainActor [weak self] in
                     guard let self, !self.stopped else { return }
                     self.videoWidth = CGFloat(max(1, hello.width))
                     self.videoHeight = CGFloat(max(1, hello.height))
                     self.accessibilityGranted = hello.accessibility
+                    if hello.audio && self.audioEnabled {
+                        self.audioPlayer.start(sampleRate: hello.audioSampleRate, channels: hello.audioChannels)
+                    } else {
+                        self.audioPlayer.stop()
+                    }
                     if !self.firstFrameRendered {
                         self.statusSubtitle = "H.264 \(hello.width)×\(hello.height) 等待首帧..."
                     }
@@ -392,6 +413,10 @@ final class H264DesktopViewModel: ObservableObject {
             },
             onFrame: { [weak self] isKey, tsMs, annexB in
                 self?.displayView?.enqueueFrame(isKey: isKey, tsMs: tsMs, annexB: annexB)
+            },
+            onAudio: { [weak self] _, aac in
+                guard let self else { return }
+                self.audioPlayer.enqueue(aacData: aac)
             },
             onStats: { [weak self] stats in
                 Task { @MainActor [weak self] in

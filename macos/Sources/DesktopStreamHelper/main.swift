@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import AudioToolbox
 import Carbon
 import CoreGraphics
 import CoreMedia
@@ -30,12 +31,18 @@ private let MSG_KEYFRAME: UInt8 = 0x02
 private let MSG_DELTA: UInt8 = 0x03
 private let MSG_STATUS: UInt8 = 0x04
 private let MSG_CLIPBOARD: UInt8 = 0x05
+private let MSG_AUDIO: UInt8 = 0x06
 
 private let CMD_CONFIG: UInt8 = 0x10
 private let CMD_REQ_KEYFRAME: UInt8 = 0x11
 private let CMD_MOUSE: UInt8 = 0x12
 private let CMD_KEY: UInt8 = 0x13
 private let CMD_CLIPBOARD: UInt8 = 0x14
+
+private let AUDIO_SAMPLE_RATE: Int = 48_000
+private let AUDIO_CHANNELS: Int = 1
+private let AUDIO_BITRATE_BPS: UInt32 = 32_000
+private let AUDIO_FRAME_SAMPLES: Int = 1024
 
 private let CLIPBOARD_KIND_TEXT: UInt8 = 1
 private let CLIPBOARD_KIND_IMAGE: UInt8 = 2
@@ -996,10 +1003,269 @@ private final class HostClipboardBridge {
     }
 }
 
+// --- Low-Bandwidth Native AAC-LC Audio Encoder (48 kHz Mono @ 32 kbps = 4 KB/s, 0 KB/s silent) ---
+
+private final class AACAudioEncoder {
+    private let queue = DispatchQueue(label: "termbridge.desktop.aac.encode", qos: .userInitiated)
+    private var converter: AudioConverterRef?
+    private var pcmRing: [Float] = []
+    private var maxOutputPacketSize: Int = 768
+    private var silentBlocks: Int = 100
+    private var closed = false
+    private let onEncoded: (UInt64, Data) -> Void
+
+    init?(onEncoded: @escaping (UInt64, Data) -> Void) {
+        self.onEncoded = onEncoded
+        var inDesc = AudioStreamBasicDescription(
+            mSampleRate: Float64(AUDIO_SAMPLE_RATE),
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: UInt32(4 * AUDIO_CHANNELS),
+            mFramesPerPacket: 1,
+            mBytesPerFrame: UInt32(4 * AUDIO_CHANNELS),
+            mChannelsPerFrame: UInt32(AUDIO_CHANNELS),
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        var outDesc = AudioStreamBasicDescription(
+            mSampleRate: Float64(AUDIO_SAMPLE_RATE),
+            mFormatID: kAudioFormatMPEG4AAC,
+            mFormatFlags: 0,
+            mBytesPerPacket: 0,
+            mFramesPerPacket: UInt32(AUDIO_FRAME_SAMPLES),
+            mBytesPerFrame: 0,
+            mChannelsPerFrame: UInt32(AUDIO_CHANNELS),
+            mBitsPerChannel: 0,
+            mReserved: 0
+        )
+        var conv: AudioConverterRef?
+        let st = AudioConverterNew(&inDesc, &outDesc, &conv)
+        guard st == noErr, let created = conv else {
+            helperLog("AACAudioEncoder AudioConverterNew failed: \(st)")
+            return nil
+        }
+        var br = AUDIO_BITRATE_BPS
+        _ = AudioConverterSetProperty(
+            created,
+            kAudioConverterEncodeBitRate,
+            UInt32(MemoryLayout<UInt32>.size),
+            &br
+        )
+        var maxPkt: UInt32 = 0
+        var maxPktSize = UInt32(MemoryLayout<UInt32>.size)
+        if AudioConverterGetProperty(created, kAudioConverterPropertyMaximumOutputPacketSize, &maxPktSize, &maxPkt) == noErr,
+           maxPkt > 0 {
+            self.maxOutputPacketSize = Int(maxPkt)
+        }
+        self.converter = created
+        self.pcmRing.reserveCapacity(AUDIO_FRAME_SAMPLES * 4)
+    }
+
+    func ingest(sampleBuffer: CMSampleBuffer, tsMs: UInt64) {
+        guard let monoSamples = Self.extractMonoFloat32(from: sampleBuffer), !monoSamples.isEmpty else {
+            return
+        }
+        queue.async { [weak self] in
+            guard let self, !self.closed else { return }
+            self.pcmRing.append(contentsOf: monoSamples)
+            // Keep latency bounded if audio ever backs up (> 200ms)
+            if self.pcmRing.count > AUDIO_FRAME_SAMPLES * 10 {
+                self.pcmRing.removeFirst(self.pcmRing.count - AUDIO_FRAME_SAMPLES * 4)
+            }
+            while self.pcmRing.count >= AUDIO_FRAME_SAMPLES {
+                let block = Array(self.pcmRing[0..<AUDIO_FRAME_SAMPLES])
+                self.pcmRing.removeFirst(AUDIO_FRAME_SAMPLES)
+                self.encodeBlock(block, tsMs: tsMs)
+            }
+        }
+    }
+
+    func close() {
+        queue.sync {
+            if self.closed { return }
+            self.closed = true
+            self.pcmRing.removeAll(keepingCapacity: false)
+            if let c = self.converter {
+                AudioConverterDispose(c)
+                self.converter = nil
+            }
+        }
+    }
+
+    deinit {
+        close()
+    }
+
+    private func encodeBlock(_ block: [Float], tsMs: UInt64) {
+        guard let conv = converter else { return }
+
+        // Silence gate (~-64 dBFS threshold, 20-block / ~420ms hangover): 0 KB/s when quiet!
+        var peak: Float = 0
+        for s in block {
+            let a = abs(s)
+            if a > peak { peak = a }
+        }
+        if peak >= 0.0006 {
+            silentBlocks = 0
+        } else {
+            silentBlocks += 1
+            if silentBlocks > 20 {
+                return
+            }
+        }
+
+        final class InputBox {
+            var samples: [Float]
+            var consumed = false
+            init(_ s: [Float]) { self.samples = s }
+        }
+        let box = InputBox(block)
+
+        var outBytes = [UInt8](repeating: 0, count: max(512, maxOutputPacketSize))
+        var outPacketCount: UInt32 = 1
+        var outPacketDesc = AudioStreamPacketDescription()
+
+        let status: OSStatus = outBytes.withUnsafeMutableBytes { rawOut in
+            var outBufList = AudioBufferList(
+                mNumberBuffers: 1,
+                mBuffers: AudioBuffer(
+                    mNumberChannels: UInt32(AUDIO_CHANNELS),
+                    mDataByteSize: UInt32(rawOut.count),
+                    mData: rawOut.baseAddress
+                )
+            )
+            let userData = Unmanaged.passUnretained(box).toOpaque()
+            return AudioConverterFillComplexBuffer(
+                conv,
+                { _, ioNumberDataPackets, ioData, _, inUserData in
+                    guard let ptr = inUserData else {
+                        ioNumberDataPackets.pointee = 0
+                        return -1
+                    }
+                    let b = Unmanaged<InputBox>.fromOpaque(ptr).takeUnretainedValue()
+                    if b.consumed {
+                        ioNumberDataPackets.pointee = 0
+                        return 100 // no more data for this call
+                    }
+                    b.consumed = true
+                    let frames = min(Int(ioNumberDataPackets.pointee), b.samples.count)
+                    ioNumberDataPackets.pointee = UInt32(frames)
+                    let byteCount = UInt32(frames * MemoryLayout<Float>.size)
+                    b.samples.withUnsafeMutableBytes { rawIn in
+                        let abl = UnsafeMutableAudioBufferListPointer(ioData)
+                        abl[0].mNumberChannels = UInt32(AUDIO_CHANNELS)
+                        abl[0].mDataByteSize = byteCount
+                        abl[0].mData = rawIn.baseAddress
+                    }
+                    return noErr
+                },
+                userData,
+                &outPacketCount,
+                &outBufList,
+                &outPacketDesc
+            )
+        }
+
+        guard (status == noErr || status == 100), outPacketCount > 0 else { return }
+        let encodedLen = Int(outPacketDesc.mDataByteSize)
+        guard encodedLen > 0, encodedLen <= outBytes.count else { return }
+        onEncoded(tsMs, Data(outBytes[0..<encodedLen]))
+    }
+
+    private static func extractMonoFloat32(from sampleBuffer: CMSampleBuffer) -> [Float]? {
+        guard let fmt = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fmt) else {
+            return nil
+        }
+        let asbd = asbdPtr.pointee
+        let numFrames = CMSampleBufferGetNumSamples(sampleBuffer)
+        guard numFrames > 0 else { return nil }
+        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        let channels = max(1, Int(asbd.mChannelsPerFrame))
+
+        var blockBuffer: CMBlockBuffer?
+        var ablSize: Int = 0
+        CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: &ablSize,
+            bufferListOut: nil,
+            bufferListSize: 0,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: 0,
+            blockBufferOut: nil
+        )
+        guard ablSize > 0 else { return nil }
+        let rawAbl = UnsafeMutableRawPointer.allocate(byteCount: ablSize, alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { rawAbl.deallocate() }
+        let ablPtr = rawAbl.bindMemory(to: AudioBufferList.self, capacity: 1)
+        let st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: ablPtr,
+            bufferListSize: ablSize,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: &blockBuffer
+        )
+        guard st == noErr else { return nil }
+
+        let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
+        guard !buffers.isEmpty else { return nil }
+
+        var mono = [Float](repeating: 0, count: numFrames)
+        if isFloat && asbd.mBitsPerChannel == 32 {
+            if isNonInterleaved {
+                let bufCount = min(channels, buffers.count)
+                let gain: Float = 1.0 / Float(bufCount)
+                for c in 0..<bufCount {
+                    guard let data = buffers[c].mData else { continue }
+                    let count = min(numFrames, Int(buffers[c].mDataByteSize) / 4)
+                    let fptr = data.assumingMemoryBound(to: Float.self)
+                    for i in 0..<count {
+                        mono[i] += fptr[i] * gain
+                    }
+                }
+            } else {
+                guard let data = buffers[0].mData else { return nil }
+                let totalFloats = Int(buffers[0].mDataByteSize) / 4
+                let availFrames = min(numFrames, totalFloats / channels)
+                let fptr = data.assumingMemoryBound(to: Float.self)
+                let gain: Float = 1.0 / Float(channels)
+                for i in 0..<availFrames {
+                    var sum: Float = 0
+                    for c in 0..<channels {
+                        sum += fptr[i * channels + c]
+                    }
+                    mono[i] = sum * gain
+                }
+            }
+            return mono
+        } else if !isFloat && asbd.mBitsPerChannel == 16 {
+            guard let data = buffers[0].mData else { return nil }
+            let i16ptr = data.assumingMemoryBound(to: Int16.self)
+            let gain: Float = 1.0 / (32768.0 * Float(channels))
+            let availFrames = min(numFrames, Int(buffers[0].mDataByteSize) / (2 * channels))
+            for i in 0..<availFrames {
+                var sum: Float = 0
+                for c in 0..<channels {
+                    sum += Float(i16ptr[i * channels + c])
+                }
+                mono[i] = sum * gain
+            }
+            return mono
+        }
+        return nil
+    }
+}
+
 // --- ScreenCaptureKit Stream Controller ---
 
 private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamDelegate {
     private let videoQueue = DispatchQueue(label: "termbridge.desktop.capture", qos: .userInteractive)
+    private let audioQueue = DispatchQueue(label: "termbridge.desktop.audio.capture", qos: .userInitiated)
     private let stateLock = NSLock()
     private let input = InputInjector()
     private let clipboard = HostClipboardBridge()
@@ -1013,6 +1279,7 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
 
     private var scStream: SCStream?
     private var encoder: H264Encoder?
+    private var audioEncoder: AACAudioEncoder?
     private var lastKeyframePayload: Data?
     private var rebuildGeneration: UInt64 = 0
     private var activeRebuildTask: Task<Void, Never>?
@@ -1023,6 +1290,7 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
     private var maxWidth: Int = 1280
     private var fps: Int = 30
     private var bitrateKbps: Int = 1000
+    private var audioEnabled: Bool = false
 
     private var encWidth: Int = 1280
     private var encHeight: Int = 800
@@ -1050,6 +1318,7 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
         maxWidth: Int?,
         fps: Int?,
         bitrateKbps: Int?,
+        audio: Bool? = nil,
         explicit: Bool = true
     ) {
         let (gen, previousTask): (UInt64, Task<Void, Never>?) = stateLock.withLock {
@@ -1058,6 +1327,7 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
             if let mw = maxWidth { self.maxWidth = max(480, min(2560, mw)) }
             if let f = fps { self.fps = max(10, min(60, f)) }
             if let br = bitrateKbps { self.bitrateKbps = max(250, min(6000, br)) }
+            if let a = audio { self.audioEnabled = a }
             self.rebuildGeneration &+= 1
             return (self.rebuildGeneration, self.activeRebuildTask)
         }
@@ -1122,19 +1392,22 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
         }
 
         // Stop previous capture session cleanly
-        let (oldStream, oldEncoder, targetMaxW, targetFps, targetBr, activePreset) = stateLock.withLock {
+        let (oldStream, oldEncoder, oldAudioEncoder, targetMaxW, targetFps, targetBr, activePreset, targetAudio) = stateLock.withLock {
             let s = scStream
             let e = encoder
+            let ae = audioEncoder
             scStream = nil
             encoder = nil
+            audioEncoder = nil
             lastKeyframePayload = nil
-            return (s, e, maxWidth, fps, bitrateKbps, preset)
+            return (s, e, ae, maxWidth, fps, bitrateKbps, preset, audioEnabled)
         }
 
         if let old = oldStream {
             try? await old.stopCapture()
         }
         oldEncoder?.close()
+        oldAudioEncoder?.close()
 
         let stillLatestBeforeStart = stateLock.withLock { self.rebuildGeneration == expectedGeneration }
         guard stillLatestBeforeStart else { return }
@@ -1187,15 +1460,29 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
             cfg.showsCursor = true
             cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             cfg.queueDepth = 3
+            cfg.capturesAudio = targetAudio
+            if targetAudio {
+                cfg.sampleRate = AUDIO_SAMPLE_RATE
+                cfg.channelCount = 2
+                cfg.excludesCurrentProcessAudio = true
+            }
+
+            let newAudioEncoder: AACAudioEncoder? = targetAudio ? AACAudioEncoder { [weak self] tsMs, aacBytes in
+                self?.emitEncodedAudio(tsMs: tsMs, aacBytes: aacBytes)
+            } : nil
 
             let stream = SCStream(filter: filter, configuration: cfg, delegate: self)
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
+            if targetAudio && newAudioEncoder != nil {
+                try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
+            }
             try await stream.startCapture()
 
             let committed: Bool = stateLock.withLock {
                 guard self.rebuildGeneration == expectedGeneration else { return false }
                 self.scStream = stream
                 self.encoder = newEncoder
+                self.audioEncoder = newAudioEncoder
                 self.encWidth = outW
                 self.encHeight = outH
                 self.consecutiveRecoveries = 0
@@ -1204,10 +1491,11 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
             if !committed {
                 try? await stream.stopCapture()
                 newEncoder.close()
+                newAudioEncoder?.close()
                 return
             }
 
-            helperLog("started stream gen=\(expectedGeneration) \(outW)x\(outH) fps=\(targetFps) br=\(targetBr)k preset=\(activePreset)")
+            helperLog("started stream gen=\(expectedGeneration) \(outW)x\(outH) fps=\(targetFps) br=\(targetBr)k preset=\(activePreset) audio=\(targetAudio && newAudioEncoder != nil)")
 
             let axOk = AXIsProcessTrusted()
             if !axOk {
@@ -1229,6 +1517,12 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
                 "accessibility": axOk,
                 "keyEvents": true,
                 "clipboard": true,
+                "audio": true,
+                "audioEnabled": targetAudio && newAudioEncoder != nil,
+                "audioCodec": "aac",
+                "audioSampleRate": AUDIO_SAMPLE_RATE,
+                "audioChannels": AUDIO_CHANNELS,
+                "audioBitrateKbps": Int(AUDIO_BITRATE_BPS / 1000),
             ])
         } catch {
             helperLog("SCStream start failed: \(error.localizedDescription)")
@@ -1240,7 +1534,16 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, sampleBuffer.isValid else { return }
+        guard sampleBuffer.isValid else { return }
+        if type == .audio {
+            let tsMs = Self.nowMs()
+            stateLock.lock()
+            let aEnc = audioEncoder
+            stateLock.unlock()
+            aEnc?.ingest(sampleBuffer: sampleBuffer, tsMs: tsMs)
+            return
+        }
+        guard type == .screen else { return }
         // Only encode complete frames with actual pixel updates (0 KB/s when idle!)
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
            let statusRaw = attachments.first?[.status] as? Int,
@@ -1256,6 +1559,14 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
         let enc = encoder
         stateLock.unlock()
         enc?.encode(pixelBuffer: pixelBuffer, pts: pts, tsMs: tsMs)
+    }
+
+    private func emitEncodedAudio(tsMs: UInt64, aacBytes: Data) {
+        var payload = Data(capacity: 8 + aacBytes.count)
+        var tsBE = tsMs.bigEndian
+        withUnsafeBytes(of: &tsBE) { payload.append(contentsOf: $0) }
+        payload.append(aacBytes)
+        sendPacket(type: MSG_AUDIO, payload: payload)
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -1389,12 +1700,13 @@ DispatchQueue.global(qos: .userInitiated).async {
                 if let clipSync = obj["clipboardSync"] as? Bool {
                     controller.setClipboardSyncEnabled(clipSync)
                 }
-                if obj["preset"] != nil || obj["maxWidth"] != nil || obj["fps"] != nil || obj["bitrateKbps"] != nil {
+                if obj["preset"] != nil || obj["maxWidth"] != nil || obj["fps"] != nil || obj["bitrateKbps"] != nil || obj["audio"] != nil {
                     controller.startOrReconfigure(
                         preset: obj["preset"] as? String,
                         maxWidth: obj["maxWidth"] as? Int,
                         fps: obj["fps"] as? Int,
-                        bitrateKbps: obj["bitrateKbps"] as? Int
+                        bitrateKbps: obj["bitrateKbps"] as? Int,
+                        audio: obj["audio"] as? Bool
                     )
                 }
             }
