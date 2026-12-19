@@ -138,11 +138,16 @@ jobs:
         env:
           RAW_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
+          $ErrorActionPreference = 'Stop'
           $ver = $env:RAW_TAG -replace '^[vV]', ''
           if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "0.13.0" }
           New-Item -ItemType Directory -Force -Path dist/Tether | Out-Null
           dotnet publish windows/Tether.App/Tether.App.csproj -c Release -r win-x64 --self-contained true -p:Version=$ver -p:DebugType=None -p:DebugSymbols=false -o dist/Tether
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet publish windows/TetherSshProxy/TetherSshProxy.csproj -c Release -r win-x64 --self-contained true -p:Version=$ver -p:DebugType=None -p:DebugSymbols=false -o dist/Tether
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path .\dist\Tether\Tether.exe)) { Write-Error "Tether.exe missing"; exit 1 }
+          if (!(Test-Path .\dist\Tether\TetherSshProxy.exe)) { Write-Error "TetherSshProxy.exe missing"; exit 1 }
           & .\dist\Tether\TetherSshProxy.exe --help
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Compress-Archive -Path dist/Tether -DestinationPath dist/Tether-windows-x64.zip -Force
