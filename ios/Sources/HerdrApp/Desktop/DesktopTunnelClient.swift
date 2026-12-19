@@ -21,6 +21,7 @@ final class DesktopTunnelClient {
     private var pingTask: Task<Void, Never>?
     private var sendQueue: [Data] = []
     private var isSending = false
+    private var didSendStreamOpen = false
     private var streamOpened = false
     private var closed = false
 
@@ -209,14 +210,29 @@ final class DesktopTunnelClient {
                     "role": .string("client"),
                     "hostId": .string(hostId),
                     "name": .string("iOS Desktop"),
-                    "wantsHosts": .bool(true),
+                    "wantsHosts": .bool(false),
                     "wantsTopology": .bool(false),
                     "clientInstanceId": .string(instanceId),
                 ])
                 try? await ws.send(.data(hello))
+                let shouldOpen: Bool = lock.withLock {
+                    if didSendStreamOpen { return false }
+                    didSendStreamOpen = true
+                    return true
+                }
+                if shouldOpen {
+                    try? await ws.send(.data(Frame.encodeStreamOpen(streamId: streamId, target: target)))
+                }
 
             case "host_list_result":
-                try? await ws.send(.data(Frame.encodeStreamOpen(streamId: streamId, target: target)))
+                let shouldOpen: Bool = lock.withLock {
+                    if didSendStreamOpen { return false }
+                    didSendStreamOpen = true
+                    return true
+                }
+                if shouldOpen {
+                    try? await ws.send(.data(Frame.encodeStreamOpen(streamId: streamId, target: target)))
+                }
 
             case "error":
                 let detail = msg["message"]?.stringValue ?? msg["code"]?.stringValue ?? "Relay 错误"

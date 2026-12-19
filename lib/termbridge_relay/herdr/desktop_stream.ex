@@ -136,15 +136,18 @@ defmodule TermbridgeRelay.Herdr.DesktopStream do
 
       if is_integer(os_pid) do
         # Give DesktopStreamHelper a brief moment to exit cleanly on stdin EOF,
-        # then SIGTERM if it is still lingering so zombie helpers never pile up.
+        # then SIGTERM and finally SIGKILL if still lingering so zombies can never pile up.
         Task.start(fn ->
-          Process.sleep(250)
-          _ = System.cmd("kill", ["-TERM", Integer.to_string(os_pid)], stderr_to_stdout: true)
+          pid_str = Integer.to_string(os_pid)
+          Process.sleep(150)
+          _ = System.cmd("kill", ["-TERM", pid_str], stderr_to_stdout: true)
+          Process.sleep(600)
+          _ = System.cmd("kill", ["-KILL", pid_str], stderr_to_stdout: true)
         end)
       end
     end
 
-    send(state.owner, {:unix_closed, state.stream_key})
+    send(state.owner, {:unix_closed, state.stream_key, self()})
     :ok
   end
 

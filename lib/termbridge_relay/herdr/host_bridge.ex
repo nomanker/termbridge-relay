@@ -160,19 +160,35 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
     {:noreply, state}
   end
 
+  def handle_info({:unix_closed, {client_id, stream_id} = key, from_pid}, state) do
+    case Map.get(state.streams, key) do
+      ^from_pid ->
+        streams = Map.delete(state.streams, key)
+        desktop_key = if state.desktop_stream_key == key, do: nil, else: state.desktop_stream_key
+        frame = Frame.encode_envelope(client_id, Frame.encode_stream_close(stream_id))
+        RelayClient.send_binary(state.relay_pid, frame)
+        {:noreply, %{state | streams: streams, desktop_stream_key: desktop_key}}
+
+      _ ->
+        # Stale close notification from a replaced worker; never evict the new live worker!
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:unix_closed, {client_id, stream_id} = key}, state) do
     case Map.pop(state.streams, key) do
       {nil, _} ->
         {:noreply, state}
 
       {_worker_pid, streams} ->
+        desktop_key = if state.desktop_stream_key == key, do: nil, else: state.desktop_stream_key
         frame = Frame.encode_envelope(client_id, Frame.encode_stream_close(stream_id))
         RelayClient.send_binary(state.relay_pid, frame)
-        {:noreply, %{state | streams: streams}}
+        {:noreply, %{state | streams: streams, desktop_stream_key: desktop_key}}
     end
   end
 
-  def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
+  def handle_info({:DOWN, ref, :process, pid, reason}, state) do
     case Map.pop(state.monitors, ref) do
       {nil, _} ->
         {:noreply, state}
@@ -180,17 +196,21 @@ defmodule TermbridgeRelay.Herdr.HostBridge do
       {{client_id, stream_id} = key, monitors} ->
         state = %{state | monitors: monitors}
 
-        case Map.pop(state.streams, key) do
-          {nil, _} ->
-            {:noreply, state}
+        case Map.get(state.streams, key) do
+          ^pid ->
+            streams = Map.delete(state.streams, key)
+            desktop_key = if state.desktop_stream_key == key, do: nil, else: state.desktop_stream_key
 
-          {_worker_pid, streams} ->
             if reason != :normal do
               frame = Frame.encode_envelope(client_id, Frame.encode_stream_close(stream_id))
               RelayClient.send_binary(state.relay_pid, frame)
             end
 
-            {:noreply, %{state | streams: streams}}
+            {:noreply, %{state | streams: streams, desktop_stream_key: desktop_key}}
+
+          _ ->
+            # Old worker exited after key was already replaced by a new worker.
+            {:noreply, state}
         end
     end
   end

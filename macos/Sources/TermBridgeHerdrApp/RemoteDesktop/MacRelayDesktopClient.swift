@@ -637,6 +637,7 @@ final class MacRelayDesktopClient {
     private var pingTask: Task<Void, Never>?
     private var sendQueue: [SendQueueItem] = []
     private var isSending = false
+    private var didSendStreamOpen = false
     private var streamOpened = false
     private var closed = false
     private var rxBuf = Data()
@@ -1038,14 +1039,29 @@ final class MacRelayDesktopClient {
                     "role": .string("client"),
                     "hostId": .string(hostID),
                     "name": .string("macOS Desktop"),
-                    "wantsHosts": .bool(true),
+                    "wantsHosts": .bool(false),
                     "wantsTopology": .bool(false),
                     "clientInstanceId": .string(instanceId),
                 ])
                 try? await ws.send(.data(hello))
+                let shouldOpen: Bool = lock.withLock {
+                    if didSendStreamOpen { return false }
+                    didSendStreamOpen = true
+                    return true
+                }
+                if shouldOpen {
+                    try? await ws.send(.data(MacRelayFrame.encodeStreamOpen(streamId: streamId, target: "desktop")))
+                }
 
             case "host_list_result":
-                try? await ws.send(.data(MacRelayFrame.encodeStreamOpen(streamId: streamId, target: "desktop")))
+                let shouldOpen: Bool = lock.withLock {
+                    if didSendStreamOpen { return false }
+                    didSendStreamOpen = true
+                    return true
+                }
+                if shouldOpen {
+                    try? await ws.send(.data(MacRelayFrame.encodeStreamOpen(streamId: streamId, target: "desktop")))
+                }
 
             case "error":
                 let detail = msg["message"]?.stringValue ?? msg["code"]?.stringValue ?? "Relay 错误"

@@ -2182,6 +2182,19 @@ private let helperApp: NSApplication = {
 
 private let controller = DesktopStreamController()
 
+signal(SIGPIPE, SIG_IGN)
+signal(SIGTERM, SIG_IGN)
+private let sigtermSource: DispatchSourceSignal = {
+    let src = DispatchSource.makeSignalSource(signal: SIGTERM, queue: DispatchQueue.global(qos: .userInteractive))
+    src.setEventHandler {
+        helperLog("received SIGTERM, releasing inputs and exiting cleanly")
+        controller.releaseAllInputs()
+        _exit(0)
+    }
+    src.resume()
+    return src
+}()
+
 helperLog("DesktopStreamHelper booted")
 // Wait briefly (350ms) for the viewer's initial CMD_CONFIG so we don't spin up
 // and immediately tear down a redundant default stream on every connect.

@@ -61,6 +61,6 @@ defmodule TermbridgeRelay.Herdr.DesktopStreamTest do
     assert ack_body == "ack:18:11"
 
     UnixStream.close(pid)
-    assert_receive {:unix_closed, {1, 42}}, 2_000
+    assert_receive {:unix_closed, {1, 42}, ^pid}, 2_000
   end
 end
