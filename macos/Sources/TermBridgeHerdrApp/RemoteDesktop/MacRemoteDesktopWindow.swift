@@ -307,6 +307,11 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
     @Published var clipboardSyncEnabled: Bool = true
     @Published var remoteSupportsClipboard: Bool = false
     @Published var audioEnabled: Bool = true
+    @Published var micEnabled: Bool = false
+    @Published var remoteSupportsMic: Bool = false
+    @Published var remoteMicVirtualDevice: String = ""
+    @Published var micRoute: String = "virtual"
+    @Published var micBannerError: String? = nil
     @Published var inputMode: MacDesktopInputMode = .local
     @Published var remoteSupportsKeyEvents: Bool = false
     @Published var composingText: String? = nil
@@ -331,6 +336,7 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
 
     private var client: MacRelayDesktopClient?
     private let audioPlayer = MacDesktopAudioPlayer()
+    private let micSender = MacDesktopMicSender()
     private lazy var clipboardSync = MacViewerClipboardSync { [weak self] kind, data in
         guard let self, self.controlEnabled, self.clipboardSyncEnabled, self.remoteSupportsClipboard else { return }
         self.client?.sendClipboard(kind: kind, data: data)
@@ -373,6 +379,8 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
         localAxPollTimer = nil
         clipboardSync.stop()
         audioPlayer.stop()
+        micSender.stop()
+        micEnabled = false
         client?.close(reason: "window closed")
         client = nil
     }
@@ -421,6 +429,40 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
         if !audioEnabled {
             audioPlayer.stop()
         }
+    }
+
+    func toggleMic() {
+        micBannerError = nil
+        if micEnabled {
+            micSender.stop()
+            micEnabled = false
+            return
+        }
+        guard remoteSupportsMic else {
+            micBannerError = "远端 Mac 版本较旧，请将远端 Tether 升级到 v0.13.1+ 以接收麦克风语音"
+            return
+        }
+        micSender.onEncoded = { [weak self] tsMs, aac in
+            self?.client?.sendMicAudio(tsMs: tsMs, aac: aac)
+        }
+        micSender.start { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self, !self.stopped else { return }
+                switch result {
+                case .success:
+                    self.micEnabled = true
+                    self.micBannerError = nil
+                case .failure(let err):
+                    self.micEnabled = false
+                    self.micBannerError = err.localizedDescription
+                }
+            }
+        }
+    }
+
+    func setMicRoute(_ route: String) {
+        micRoute = route
+        client?.sendMicRoute(route)
     }
 
     func toggleControl() {
@@ -567,6 +609,9 @@ private final class MacRemoteDesktopViewModel: ObservableObject {
                     self.accessibilityGranted = hello.accessibility
                     self.remoteSupportsKeyEvents = hello.keyEvents
                     self.remoteSupportsClipboard = hello.clipboard
+                    self.remoteSupportsMic = hello.mic
+                    self.remoteMicVirtualDevice = hello.micVirtualDevice
+                    self.micRoute = hello.micRoute
                     self.displayView?.remoteSupportsKeyEvents = hello.keyEvents
                     let clipActive = self.controlEnabled && self.clipboardSyncEnabled && hello.clipboard
                     self.clipboardSync.setEnabled(clipActive, pushCurrentNow: clipActive)
@@ -686,6 +731,22 @@ private struct MacRemoteDesktopView: View {
     var body: some View {
         VStack(spacing: 0) {
             toolbar
+            if let micErr = vm.micBannerError {
+                HStack(spacing: 8) {
+                    Image(systemName: "mic.slash")
+                        .foregroundColor(.orange)
+                    Text(micErr)
+                        .font(.caption)
+                        .foregroundColor(.white)
+                    Spacer()
+                    Button("关闭") { vm.micBannerError = nil }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.22))
+            }
             Divider()
 
             ZStack {
@@ -867,8 +928,29 @@ private struct MacRemoteDesktopView: View {
                 ? "远端声音已开启（AAC 32kbps ≈ 4 KB/s，静音时 0 KB/s，点击静音）"
                 : "远端声音已静音（点击开启）")
 
+            Button {
+                vm.toggleMic()
+            } label: {
+                Image(systemName: vm.micEnabled ? "mic.fill" : "mic.slash")
+            }
+            .buttonStyle(.bordered)
+            .tint(vm.micEnabled ? .red : nil)
+            .controlSize(.small)
+            .help(micHelpText)
+
             Menu("快捷键") {
                 Button("切换远端输入法") { vm.switchRemoteIME() }
+                if vm.remoteSupportsMic {
+                    Divider()
+                    if !vm.remoteMicVirtualDevice.isEmpty {
+                        Button("\(vm.micRoute == "virtual" ? "✓ " : "")麦克风输出 → 虚拟麦克风 (\(vm.remoteMicVirtualDevice))") {
+                            vm.setMicRoute("virtual")
+                        }
+                    }
+                    Button("\(vm.micRoute == "speaker" ? "✓ " : "")麦克风输出 → 远端扬声器") {
+                        vm.setMicRoute("speaker")
+                    }
+                }
                 Divider()
                 Button("Esc") { vm.sendKey("esc") }
                 Button("⌘ Tab") { vm.sendKey("cmd_tab") }
@@ -910,6 +992,18 @@ private struct MacRemoteDesktopView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(Color(NSColor.windowBackgroundColor))
+    }
+
+    private var micHelpText: String {
+        if !vm.remoteSupportsMic {
+            return "麦克风回传（需将远端 Mac Tether 升级至 v0.13.1+）"
+        }
+        let dest = (vm.micRoute == "virtual" && !vm.remoteMicVirtualDevice.isEmpty)
+            ? "远端虚拟麦克风（\(vm.remoteMicVirtualDevice)）"
+            : "远端扬声器（若需会议/语音 App 收音，可在远端安装 brew install blackhole-2ch）"
+        return vm.micEnabled
+            ? "本机麦克风回传中 → \(dest)（AAC 32kbps，不说话 0 KB/s，点击关闭）"
+            : "点击开启本机麦克风回传 → \(dest)"
     }
 }
 

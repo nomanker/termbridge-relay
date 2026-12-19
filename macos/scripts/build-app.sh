@@ -106,6 +106,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
   </dict>
   <key>NSAppleEventsUsageDescription</key>
   <string>Tether 需要自动化权限以在您选择的终端中打开远程 Herdr 会话。</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Tether 需要麦克风权限，以便在远程桌面会话中将您的语音实时传回远端 Mac。</string>
 </dict>
 </plist>
 PLIST

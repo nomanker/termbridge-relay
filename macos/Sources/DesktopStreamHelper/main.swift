@@ -1,7 +1,9 @@
+import AVFoundation
 import AppKit
 import ApplicationServices
 import AudioToolbox
 import Carbon
+import CoreAudio
 import CoreGraphics
 import CoreMedia
 import CoreVideo
@@ -39,6 +41,7 @@ private let CMD_REQ_KEYFRAME: UInt8 = 0x11
 private let CMD_MOUSE: UInt8 = 0x12
 private let CMD_KEY: UInt8 = 0x13
 private let CMD_CLIPBOARD: UInt8 = 0x14
+private let CMD_MIC_AUDIO: UInt8 = 0x15
 
 private let AUDIO_SAMPLE_RATE: Int = 48_000
 private let AUDIO_CHANNELS: Int = 1
@@ -1443,6 +1446,311 @@ private final class RemoteCaretTracker {
     }
 }
 
+// --- Remote Mic AAC-LC Audio Receiver (Viewer Mic -> Remote Mac Virtual Mic / Speaker) ---
+
+private final class RemoteMicAudioPlayer {
+    struct AudioDevInfo {
+        let id: AudioDeviceID
+        let name: String
+        let outputStreams: Int
+        let inputStreams: Int
+        let isVirtual: Bool
+    }
+
+    private let queue = DispatchQueue(label: "termbridge.desktop.mic.player", qos: .userInteractive)
+    private let stateLock = NSLock()
+    private var engine = AVAudioEngine()
+    private var playerNode = AVAudioPlayerNode()
+
+    private var compressedFormat: AVAudioFormat?
+    private var pcmFormat: AVAudioFormat?
+    private var converter: AVAudioConverter?
+    private var started = false
+    private var pendingBuffers = 0
+    private let maxPendingBuffers = 6
+
+    private var _virtualDevice: AudioDevInfo?
+    private var _route: String = "speaker" // "virtual" or "speaker"
+
+    var virtualDeviceName: String {
+        stateLock.withLock { _virtualDevice?.name ?? "" }
+    }
+
+    var activeRoute: String {
+        stateLock.withLock { _route }
+    }
+
+    init() {
+        let virt = Self.findPreferredVirtualLoopbackDevice()
+        stateLock.withLock {
+            self._virtualDevice = virt
+            self._route = (virt != nil) ? "virtual" : "speaker"
+        }
+        if let virt {
+            helperLog("remote mic virtual loopback device detected: \(virt.name) (id=\(virt.id))")
+        } else {
+            helperLog("no virtual audio loopback device found; remote mic defaults to speaker")
+        }
+    }
+
+    func setRoute(_ requested: String) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let virt = Self.findPreferredVirtualLoopbackDevice()
+            let clean = requested.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolved: String
+            if clean == "virtual" && virt != nil {
+                resolved = "virtual"
+            } else if clean == "speaker" {
+                resolved = "speaker"
+            } else {
+                resolved = (virt != nil) ? "virtual" : "speaker"
+            }
+            let changed: Bool = self.stateLock.withLock {
+                let prev = self._route
+                let prevId = self._virtualDevice?.id
+                self._virtualDevice = virt
+                self._route = resolved
+                return prev != resolved || prevId != virt?.id
+            }
+            if changed && self.started {
+                self.stopLocked()
+                self.configureLocked()
+            }
+            helperLog("remote mic route set to \(resolved) (virtual=\(virt?.name ?? "none"))")
+        }
+    }
+
+    func enqueue(aacData: Data) {
+        guard !aacData.isEmpty else { return }
+        queue.async { [weak self] in
+            self?.decodeAndPlayLocked(aacData)
+        }
+    }
+
+    func stop() {
+        queue.sync {
+            self.stopLocked()
+        }
+    }
+
+    private func configureLocked() {
+        stopLocked()
+
+        let (route, virtDev): (String, AudioDevInfo?) = stateLock.withLock { (_route, _virtualDevice) }
+
+        var inDesc = AudioStreamBasicDescription(
+            mSampleRate: Double(AUDIO_SAMPLE_RATE),
+            mFormatID: kAudioFormatMPEG4AAC,
+            mFormatFlags: 0,
+            mBytesPerPacket: 0,
+            mFramesPerPacket: UInt32(AUDIO_FRAME_SAMPLES),
+            mBytesPerFrame: 0,
+            mChannelsPerFrame: UInt32(AUDIO_CHANNELS),
+            mBitsPerChannel: 0,
+            mReserved: 0
+        )
+        guard let inFmt = AVAudioFormat(streamDescription: &inDesc),
+              let outFmt = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: Double(AUDIO_SAMPLE_RATE),
+                channels: UInt32(AUDIO_CHANNELS),
+                interleaved: false
+              ),
+              let conv = AVAudioConverter(from: inFmt, to: outFmt) else {
+            return
+        }
+
+        engine = AVAudioEngine()
+        playerNode = AVAudioPlayerNode()
+
+        // Bind AVAudioEngine's output HAL unit to the virtual loopback device when route == "virtual"
+        if route == "virtual", let dev = virtDev, let outputUnit = engine.outputNode.audioUnit {
+            var devId = dev.id
+            let st = AudioUnitSetProperty(
+                outputUnit,
+                kAudioOutputUnitProperty_CurrentDevice,
+                kAudioUnitScope_Global,
+                0,
+                &devId,
+                UInt32(MemoryLayout<AudioDeviceID>.size)
+            )
+            if st != noErr {
+                helperLog("warning: failed to bind remote mic output to \(dev.name) (status=\(st)), falling back to default output")
+            }
+        }
+
+        engine.attach(playerNode)
+        engine.connect(playerNode, to: engine.mainMixerNode, format: outFmt)
+
+        do {
+            try engine.start()
+            playerNode.play()
+            self.compressedFormat = inFmt
+            self.pcmFormat = outFmt
+            self.converter = conv
+            self.pendingBuffers = 0
+            self.started = true
+        } catch {
+            helperLog("RemoteMicAudioPlayer start failed: \(error.localizedDescription)")
+            stopLocked()
+        }
+    }
+
+    private func decodeAndPlayLocked(_ aacData: Data) {
+        if !started {
+            configureLocked()
+        }
+        guard started,
+              let inFmt = compressedFormat,
+              let outFmt = pcmFormat,
+              let conv = converter else { return }
+
+        if pendingBuffers >= maxPendingBuffers {
+            return
+        }
+
+        let inBuf = AVAudioCompressedBuffer(
+            format: inFmt,
+            packetCapacity: 1,
+            maximumPacketSize: max(aacData.count, 1024)
+        )
+        inBuf.packetCount = 1
+        inBuf.byteLength = UInt32(aacData.count)
+        aacData.copyBytes(to: inBuf.data.assumingMemoryBound(to: UInt8.self), count: aacData.count)
+        if let descs = inBuf.packetDescriptions {
+            descs[0].mStartOffset = 0
+            descs[0].mVariableFramesInPacket = 0
+            descs[0].mDataByteSize = UInt32(aacData.count)
+        }
+
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: outFmt, frameCapacity: AVAudioFrameCount(AUDIO_FRAME_SAMPLES)) else { return }
+        var supplied = false
+        var err: NSError?
+        let status = conv.convert(to: outBuf, error: &err) { _, outStatus in
+            if supplied {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            supplied = true
+            outStatus.pointee = .haveData
+            return inBuf
+        }
+        guard status != .error, err == nil, outBuf.frameLength > 0 else { return }
+
+        if !engine.isRunning {
+            try? engine.start()
+        }
+        if !playerNode.isPlaying {
+            playerNode.play()
+        }
+
+        pendingBuffers += 1
+        playerNode.scheduleBuffer(outBuf) { [weak self] in
+            self?.queue.async {
+                if let self, self.pendingBuffers > 0 {
+                    self.pendingBuffers -= 1
+                }
+            }
+        }
+    }
+
+    private func stopLocked() {
+        started = false
+        pendingBuffers = 0
+        playerNode.stop()
+        if engine.isRunning {
+            engine.stop()
+        }
+        converter = nil
+        compressedFormat = nil
+        pcmFormat = nil
+    }
+
+    private static func findPreferredVirtualLoopbackDevice() -> AudioDevInfo? {
+        let devices = listCoreAudioDevices()
+        let loopback = devices.filter { dev in
+            guard dev.outputStreams > 0 && dev.inputStreams > 0 else { return false }
+            let low = dev.name.lowercased()
+            return dev.isVirtual
+                || low.contains("blackhole")
+                || low.contains("vb-cable")
+                || low.contains("soundflower")
+                || low.contains("orayvirtual")
+                || low.contains("loopback")
+                || low.contains("virtual")
+        }
+        if let bh = loopback.first(where: { $0.name.lowercased().contains("blackhole") }) {
+            return bh
+        }
+        return loopback.first
+    }
+
+    private static func listCoreAudioDevices() -> [AudioDevInfo] {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize) == noErr,
+              dataSize > 0 else {
+            return []
+        }
+        let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
+        var ids = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize, &ids) == noErr else {
+            return []
+        }
+        return ids.compactMap { id in
+            guard let name = deviceName(id) else { return nil }
+            let outCount = streamCount(id, scope: kAudioObjectPropertyScopeOutput)
+            let inCount = streamCount(id, scope: kAudioObjectPropertyScopeInput)
+            let transport = transportType(id)
+            let isVirt = (transport == kAudioDeviceTransportTypeVirtual || transport == kAudioDeviceTransportTypeAggregate)
+            return AudioDevInfo(id: id, name: name, outputStreams: outCount, inputStreams: inCount, isVirtual: isVirt)
+        }
+    }
+
+    private static func deviceName(_ id: AudioDeviceID) -> String? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioObjectPropertyName,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var name: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &name) == noErr,
+              let cfStr = name?.takeRetainedValue() else {
+            return nil
+        }
+        return cfStr as String
+    }
+
+    private static func streamCount(_ id: AudioDeviceID, scope: AudioObjectPropertyScope) -> Int {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreams,
+            mScope: scope,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &addr, 0, nil, &size) == noErr else { return 0 }
+        return Int(size) / MemoryLayout<AudioStreamID>.size
+    }
+
+    private static func transportType(_ id: AudioDeviceID) -> UInt32 {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var transport: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        _ = AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &transport)
+        return transport
+    }
+}
+
 // --- ScreenCaptureKit Stream Controller ---
 
 private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamDelegate {
@@ -1452,6 +1760,7 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
     private let input = InputInjector()
     private let clipboard = HostClipboardBridge()
     private let caretTracker = RemoteCaretTracker()
+    private let micPlayer = RemoteMicAudioPlayer()
 
     override init() {
         super.init()
@@ -1554,12 +1863,23 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
         clipboard.applyFromViewer(payload)
     }
 
+    func handleMicAudio(_ payload: Data) {
+        guard payload.count > 8 else { return }
+        let aac = payload.subdata(in: 8..<payload.count)
+        micPlayer.enqueue(aacData: aac)
+    }
+
+    func setMicRoute(_ route: String) {
+        micPlayer.setRoute(route)
+    }
+
     func setClipboardSyncEnabled(_ enabled: Bool) {
         clipboard.setEnabled(enabled)
     }
 
     func releaseAllInputs() {
         input.releaseAllSync()
+        micPlayer.stop()
     }
 
     private func rebuildStream(expectedGeneration: UInt64) async {
@@ -1711,6 +2031,9 @@ private final class DesktopStreamController: NSObject, SCStreamOutput, SCStreamD
                 "audioChannels": AUDIO_CHANNELS,
                 "audioBitrateKbps": Int(AUDIO_BITRATE_BPS / 1000),
                 "caret": true,
+                "mic": true,
+                "micVirtualDevice": micPlayer.virtualDeviceName,
+                "micRoute": micPlayer.activeRoute,
             ])
             caretTracker.scheduleCheck()
         } catch {
@@ -1889,6 +2212,9 @@ DispatchQueue.global(qos: .userInitiated).async {
                 if let clipSync = obj["clipboardSync"] as? Bool {
                     controller.setClipboardSyncEnabled(clipSync)
                 }
+                if let micRoute = obj["micRoute"] as? String {
+                    controller.setMicRoute(micRoute)
+                }
                 if obj["preset"] != nil || obj["maxWidth"] != nil || obj["fps"] != nil || obj["bitrateKbps"] != nil || obj["audio"] != nil {
                     controller.startOrReconfigure(
                         preset: obj["preset"] as? String,
@@ -1907,6 +2233,8 @@ DispatchQueue.global(qos: .userInitiated).async {
             controller.handleKey(payload)
         case CMD_CLIPBOARD:
             controller.handleClipboard(payload)
+        case CMD_MIC_AUDIO:
+            controller.handleMicAudio(payload)
         default:
             break
         }

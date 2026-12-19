@@ -302,6 +302,9 @@ struct MacDesktopHello {
     let audio: Bool
     let audioSampleRate: Int
     let audioChannels: Int
+    let mic: Bool
+    let micVirtualDevice: String
+    let micRoute: String
 }
 
 struct MacDesktopStats {
@@ -339,6 +342,7 @@ enum MacDesktopProtocol {
     static let cmdMouse: UInt8 = 0x12
     static let cmdKey: UInt8 = 0x13
     static let cmdClipboard: UInt8 = 0x14
+    static let cmdMicAudio: UInt8 = 0x15
 
     static let clipboardKindText: UInt8 = 1
     static let clipboardKindImage: UInt8 = 2
@@ -380,6 +384,19 @@ enum MacDesktopProtocol {
     static func encodeAudioToggle(_ enabled: Bool) -> Data {
         let payload = (try? JSONSerialization.data(withJSONObject: ["audio": enabled])) ?? Data()
         return encodePacket(type: cmdConfig, payload: payload)
+    }
+
+    static func encodeMicRoute(_ route: String) -> Data {
+        let payload = (try? JSONSerialization.data(withJSONObject: ["micRoute": route])) ?? Data()
+        return encodePacket(type: cmdConfig, payload: payload)
+    }
+
+    static func encodeMicAudio(tsMs: UInt64, aac: Data) -> Data {
+        var payload = Data(capacity: 8 + aac.count)
+        var tsBE = tsMs.bigEndian
+        withUnsafeBytes(of: &tsBE) { payload.append(contentsOf: $0) }
+        payload.append(aac)
+        return encodePacket(type: cmdMicAudio, payload: payload)
     }
 
     static func encodeClipboardSyncToggle(_ enabled: Bool) -> Data {
@@ -710,6 +727,28 @@ final class MacRelayDesktopClient {
 
     func sendAudioEnabled(_ enabled: Bool) {
         sendPacket(MacDesktopProtocol.encodeAudioToggle(enabled))
+    }
+
+    func sendMicRoute(_ route: String) {
+        sendPacket(MacDesktopProtocol.encodeMicRoute(route))
+    }
+
+    func sendMicAudio(tsMs: UInt64, aac: Data) {
+        guard !aac.isEmpty else { return }
+        let pkt = MacDesktopProtocol.encodeMicAudio(tsMs: tsMs, aac: aac)
+        let frame = MacRelayFrame.encodeStreamData(streamId: streamId, data: pkt)
+        let startWs: URLSessionWebSocketTask? = lock.withLock {
+            guard !closed, streamOpened, let ws = wsTask else { return nil }
+            // Drop stale mic frames if network is congested so voice never lags behind
+            if sendQueue.count >= 28 { return nil }
+            sendQueue.append(.normal(frame))
+            if isSending { return nil }
+            isSending = true
+            return ws
+        }
+        if let ws = startWs {
+            drainSendQueue(ws: ws)
+        }
     }
 
     func sendClipboardSyncEnabled(_ enabled: Bool) {
@@ -1102,7 +1141,10 @@ final class MacRelayDesktopClient {
                         clipboard: (j["clipboard"] as? Bool) ?? false,
                         audio: (j["audio"] as? Bool) ?? false,
                         audioSampleRate: (j["audioSampleRate"] as? NSNumber)?.intValue ?? 48_000,
-                        audioChannels: (j["audioChannels"] as? NSNumber)?.intValue ?? 1
+                        audioChannels: (j["audioChannels"] as? NSNumber)?.intValue ?? 1,
+                        mic: (j["mic"] as? Bool) ?? false,
+                        micVirtualDevice: (j["micVirtualDevice"] as? String) ?? "",
+                        micRoute: (j["micRoute"] as? String) ?? "speaker"
                     )
                     onHello(hello)
                 }
