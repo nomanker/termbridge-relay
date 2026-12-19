@@ -57,3 +57,23 @@ jobs:
         run: |
           brew install xcodegen
           ./ios/scripts/build-ipa.sh
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Run Tether.Core unit tests
+        run: dotnet test windows/Tether.Core.Tests/Tether.Core.Tests.csproj -c Release
+
+      - name: Publish Tether Windows client & SSH proxy
+        shell: pwsh
+        run: |
+          dotnet publish windows/Tether.App/Tether.App.csproj -c Release -r win-x64 --self-contained true -p:DebugType=None -p:DebugSymbols=false -o dist/Tether
+          dotnet publish windows/TetherSshProxy/TetherSshProxy.csproj -c Release -r win-x64 --self-contained true -p:DebugType=None -p:DebugSymbols=false -o dist/Tether
+          & .\dist\Tether\TetherSshProxy.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

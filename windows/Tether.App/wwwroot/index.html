@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tether</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Dashboard View -->
+  <div id="dashboardView" class="view active">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo">&gt;_</div>
+        <div>
+          <div class="brand-title">Tether <span id="versionBadge" class="badge">v0.13.0</span></div>
+          <div class="brand-sub" id="statusLine"><span id="statusDot" class="dot idle"></span><span id="statusText">初始化中...</span></div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="btnImportClip" class="btn secondary" title="从剪贴板导入 Mac 端复制的 termbridge://pair 链接">粘贴配对链接</button>
+        <button id="btnSettings" class="btn secondary">连接设置</button>
+        <button id="btnUpdate" class="btn secondary">检查更新</button>
+      </div>
+    </header>
+
+    <div class="profiles-bar">
+      <div id="profileTabs" class="profile-tabs"></div>
+      <button id="btnNewProfile" class="btn-chip" title="新建独立中继配置">+ 新建配置</button>
+    </div>
+
+    <main class="main-content">
+      <div id="toast" class="toast hidden"></div>
+
+      <section class="section">
+        <div class="section-head">
+          <h2>在线电脑 (<span id="hostCount">0</span>)</h2>
+          <span class="hint">点击「远程桌面」进入实时 H.264 画面与声音，或点「SSH」一键打开远端终端</span>
+        </div>
+        <div id="hostList" class="host-list"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settingsModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>中继连接设置</h3>
+        <button id="btnCloseSettings" class="icon-btn">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="field">
+          <span>快速导入配对链接（termbridge://pair?...）</span>
+          <div class="row-gap">
+            <input id="inPairingUri" type="text" placeholder="粘贴从 Mac 端复制的配对链接..." />
+            <button id="btnApplyPairing" class="btn primary">导入</button>
+          </div>
+        </label>
+        <div class="divider"></div>
+        <label class="field">
+          <span>配置名称</span>
+          <input id="inProfileName" type="text" placeholder="默认 / 公司内网" />
+        </label>
+        <label class="field">
+          <span>中继地址（Relay URL）</span>
+          <input id="inRelayUrl" type="text" placeholder="wss://你的服务器:8001/r/... 或 wss://{ip}:8001/r/..." />
+        </label>
+        <label class="field">
+          <span>动态发现地址（可选）</span>
+          <div class="row-gap">
+            <input id="inDiscoveryUrl" type="text" placeholder="https://... （留空则直连上方中继地址）" />
+            <button id="btnTestDiscovery" class="btn secondary">测试</button>
+          </div>
+        </label>
+        <label class="field">
+          <span>动态发现 Token（可选）</span>
+          <input id="inDiscoveryToken" type="password" placeholder="Bearer Token" />
+        </label>
+        <label class="field">
+          <span>房间密钥（Secret）</span>
+          <input id="inSecret" type="password" placeholder="中继房间密钥" />
+        </label>
+        <label class="field">
+          <span>TLS 证书指纹 SHA-256（自签名证书必填）</span>
+          <input id="inTlsPin" type="text" placeholder="64 位十六进制指纹（支持 sha256: 前缀）" />
+        </label>
+        <div id="settingsMsg" class="settings-msg hidden"></div>
+      </div>
+      <div class="modal-foot">
+        <button id="btnDeleteProfile" class="btn danger">删除此配置</button>
+        <div class="spacer"></div>
+        <button id="btnCancelSettings" class="btn secondary">取消</button>
+        <button id="btnSaveSettings" class="btn primary">保存并重连</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Remote Desktop View -->
+  <div id="desktopView" class="view">
+    <header class="desktop-toolbar">
+      <button id="btnBack" class="btn secondary sm">← 返回</button>
+      <span id="dtDot" class="dot connecting"></span>
+      <span id="dtHostName" class="dt-host">Mac</span>
+      <span id="dtStats" class="dt-stats">正在连接 H.264...</span>
+
+      <div class="spacer"></div>
+
+      <div class="preset-group" id="presetGroup">
+        <button class="preset-btn" data-preset="eco">省流</button>
+        <button class="preset-btn" data-preset="smooth">流畅</button>
+        <button class="preset-btn active" data-preset="hd">高清</button>
+        <button class="preset-btn" data-preset="uhd">超清</button>
+      </div>
+
+      <button id="btnZoomReset" class="btn secondary sm hidden" title="点击还原 100% 缩放">100%</button>
+      <button id="btnCtrlToCmd" class="btn toggle sm active" title="开启后 Windows Ctrl+C/V/A/Z/S/W/T 自动映射为 Mac ⌘ 快捷键">Ctrl→⌘</button>
+      <button id="btnSendCtrlC" class="btn secondary sm" title="发送真正的 Ctrl+C 中断给远端终端">^C</button>
+      <button id="btnClipboard" class="btn toggle sm active" title="双向同步 Windows 与 Mac 剪贴板（文字与图片）">剪贴板</button>
+      <button id="btnAudio" class="btn toggle sm active" title="开启/静音远端 Mac 系统声音（32kbps AAC）">🔊 声音</button>
+      <button id="btnFullscreen" class="btn secondary sm" title="全屏切换">全屏</button>
+      <button id="btnReconnect" class="btn secondary sm" title="重新连接">重连</button>
+    </header>
+
+    <div id="canvasStage" class="canvas-stage" tabindex="0">
+      <canvas id="desktopCanvas"></canvas>
+      <!-- Transparent caret-tracking textarea so Windows Pinyin/Doubao IME candidate window follows remote cursor -->
+      <textarea id="imeInput" class="ime-proxy" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+
+      <div id="dtOverlay" class="dt-overlay">
+        <div class="spinner" id="dtSpinner"></div>
+        <div id="dtOverlayMsg" class="dt-overlay-msg">正在建立 H.264 硬件实时流...</div>
+        <button id="btnOverlayRetry" class="btn primary hidden">重试连接</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

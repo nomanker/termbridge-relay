@@ -121,8 +121,39 @@ jobs:
           name: release-android
           path: dist/*.apk
 
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Run Tether.Core unit tests
+        run: dotnet test windows/Tether.Core.Tests/Tether.Core.Tests.csproj -c Release
+
+      - name: Build and package Windows client (Tether-windows-x64.zip)
+        shell: pwsh
+        env:
+          RAW_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          $ver = $env:RAW_TAG -replace '^[vV]', ''
+          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "0.13.0" }
+          New-Item -ItemType Directory -Force -Path dist/Tether | Out-Null
+          dotnet publish windows/Tether.App/Tether.App.csproj -c Release -r win-x64 --self-contained true -p:Version=$ver -p:DebugType=None -p:DebugSymbols=false -o dist/Tether
+          dotnet publish windows/TetherSshProxy/TetherSshProxy.csproj -c Release -r win-x64 --self-contained true -p:Version=$ver -p:DebugType=None -p:DebugSymbols=false -o dist/Tether
+          & .\dist\Tether\TetherSshProxy.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive -Path dist/Tether -DestinationPath dist/Tether-windows-x64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/Tether-windows-x64.zip
+
   publish:
-    needs: [build, build-android]
+    needs: [build, build-android, build-windows]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4

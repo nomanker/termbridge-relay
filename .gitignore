@@ -22,6 +22,8 @@ erl_crash.dump
 /ios/.swiftpm/
 /ios/build/
 /ios/*.xcodeproj/
+/windows/**/bin/
+/windows/**/obj/
 .DS_Store
 
 
