@@ -110,7 +110,7 @@
       tabs.appendChild(btn);
     }
 
-    const hosts = (appState.hosts || []).filter((h) => !h.hostId.startsWith('diag-'));
+    const hosts = (appState.hosts || []).filter((h) => (h.hostId || '').startsWith('herdr-'));
     $('hostCount').textContent = String(hosts.length);
     const list = $('hostList');
     list.innerHTML = '';

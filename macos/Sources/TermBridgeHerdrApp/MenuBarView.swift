@@ -251,7 +251,6 @@ struct MenuBarView: View {
             } else {
                 VStack(spacing: 6) {
                     ForEach(runtime.onlineHosts) { host in
-                        let isHerdrHost = host.hostID.hasPrefix("herdr-")
                         HStack {
                             VStack(alignment: .leading, spacing: 1) {
                                 HStack(spacing: 4) {
@@ -265,55 +264,45 @@ struct MenuBarView: View {
                                             .padding(.vertical, 1)
                                             .background(Color.accentColor.opacity(0.15))
                                             .cornerRadius(4)
-                                    } else if !isHerdrHost {
-                                        Text("旧版 Host")
-                                            .font(.caption2)
-                                            .foregroundColor(.orange)
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 1)
-                                            .background(Color.orange.opacity(0.15))
-                                            .cornerRadius(4)
                                     }
                                 }
-                                Text(isHerdrHost ? host.hostID : "\(host.hostID) · 需开启本应用「共享本机 Herdr」")
+                                Text(host.hostID)
                                     .font(.caption2)
                                     .foregroundColor(.secondary)
                                     .lineLimit(1)
                             }
                             Spacer()
-                            if isHerdrHost {
-                                Button {
-                                    runtime.uploadClipboardImageToRemote(targetHost: host)
-                                } label: {
-                                    Image(systemName: "photo")
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .disabled(runtime.uploadingClipboardImage)
-                                .help("将剪贴板图片上传并插入 \(host.name) 的当前 Pane（全局快捷键 ⌥⌘V）")
-
-                                Button {
-                                    runtime.openRemoteDesktop(host: host)
-                                } label: {
-                                    Image(systemName: "display")
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .help("打开 \(host.name) 的实时硬件 H.264 远程桌面")
-
-                                Button("SSH") {
-                                    runtime.openNativeHerdrSSH(host: host)
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                                .help("原生 herdr --remote SSH 直连（自动写入 ~/.ssh/config，支持压缩与 herdr machine add）")
+                            Button {
+                                runtime.uploadClipboardImageToRemote(targetHost: host)
+                            } label: {
+                                Image(systemName: "photo")
                             }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(runtime.uploadingClipboardImage)
+                            .help("将剪贴板图片上传并插入 \(host.name) 的当前 Pane（全局快捷键 ⌥⌘V）")
+
+                            Button {
+                                runtime.openRemoteDesktop(host: host)
+                            } label: {
+                                Image(systemName: "display")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .help("打开 \(host.name) 的实时硬件 H.264 远程桌面")
+
+                            Button("SSH") {
+                                runtime.openNativeHerdrSSH(host: host)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .help("原生 herdr --remote SSH 直连（自动写入 ~/.ssh/config，支持压缩与 herdr machine add）")
+
                             Button("隧道") {
                                 runtime.openRemoteHerdr(host: host)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
-                            .disabled(!isHerdrHost)
                             .help("免 SSH 配置直接通过本地 Socket 隧道打开 \(host.name) 的 Herdr")
                         }
                         .padding(8)

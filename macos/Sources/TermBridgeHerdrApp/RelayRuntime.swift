@@ -721,8 +721,7 @@ final class RelayRuntime: ObservableObject {
             }
             if let list = payload["hosts"] as? [[String: Any]] {
                 onlineHosts = list.compactMap { item in
-                    guard let id = item["hostId"] as? String, !id.isEmpty else { return nil }
-                    if id.hasPrefix("diag-") { return nil }
+                    guard let id = item["hostId"] as? String, id.hasPrefix("herdr-") else { return nil }
                     let name = (item["name"] as? String) ?? id
                     return OnlineHost(hostID: id, name: name)
                 }
