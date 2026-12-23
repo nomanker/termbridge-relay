@@ -26,6 +26,7 @@ final class RelayRuntime: ObservableObject {
     @Published var onlineHosts: [OnlineHost] = []
     @Published var localHerdrRunning: Bool = false
     @Published var hostSharingActive: Bool = false
+    @Published var activeHostProfileIDs: Set<String> = []
     @Published var lastError: String?
     @Published var toastMessage: String?
     @Published var launchAtLogin: Bool = false
@@ -35,8 +36,10 @@ final class RelayRuntime: ObservableObject {
 
     private var monitorProcess: Process?
     private var monitorStdinPipe: Pipe?
-    private var hostProcess: Process?
-    private var hostStdinPipe: Pipe?
+    private var hostProcesses: [String: Process] = [:]
+    private var hostStdinPipes: [String: Pipe] = [:]
+    private var hostConfigSignatures: [String: String] = [:]
+    private var cliSocketOwnerProfileID: String?
     private var herdrCheckTimer: Timer?
     private var hotKey: GlobalHotKey?
     private var stdoutBuffer = Data()
@@ -168,11 +171,7 @@ final class RelayRuntime: ObservableObject {
             profiles[idx] = config
         }
         persistStore()
-        if enabled {
-            startHostBridge()
-        } else {
-            stopHostBridge()
-        }
+        syncAllHostBridges()
     }
 
     func toggleLaunchAtLogin(_ enabled: Bool) {
@@ -497,7 +496,7 @@ final class RelayRuntime: ObservableObject {
         hotKey?.unregister()
         hotKey = nil
         herdrCheckTimer?.invalidate()
-        stopHostBridge()
+        stopAllHostBridges()
         stopMonitor()
     }
 
@@ -506,8 +505,11 @@ final class RelayRuntime: ObservableObject {
     private func applyConfig(restartAll: Bool) {
         if restartAll {
             stopMonitor()
-            stopHostBridge()
         }
+
+        // Keep every profile with `shareLocalHerdr == true` online in its own Relay room
+        // even when viewing or switching to another profile tab!
+        syncAllHostBridges()
 
         guard config.isConfigured else {
             connectionState = .unconfigured
@@ -516,9 +518,6 @@ final class RelayRuntime: ObservableObject {
         }
 
         startMonitor()
-        if config.shareLocalHerdr {
-            startHostBridge()
-        }
     }
 
     private func startMonitor() {
@@ -582,26 +581,81 @@ final class RelayRuntime: ObservableObject {
         }
     }
 
-    private func startHostBridge() {
-        guard config.isConfigured else {
-            hostSharingActive = false
-            return
+    private func hostSignature(for profile: RelayConfig) -> String {
+        [
+            profile.effectiveRelayTemplate,
+            profile.discoveryURL.trimmingCharacters(in: .whitespacesAndNewlines),
+            profile.discoveryToken.trimmingCharacters(in: .whitespacesAndNewlines),
+            profile.secret,
+            profile.normalizedPin,
+            profile.hostID,
+            profile.hostName,
+        ].joined(separator: "\u{1F}")
+    }
+
+    private func syncAllHostBridges() {
+        let desiredProfiles = profiles.filter { $0.shareLocalHerdr && $0.isConfigured }
+        let desiredByID = Dictionary(uniqueKeysWithValues: desiredProfiles.map { ($0.id, $0) })
+
+        // 1. Stop any running host bridge that was removed, disabled, or whose connection config changed
+        for runningID in Array(hostProcesses.keys) {
+            guard let desired = desiredByID[runningID] else {
+                stopHostBridge(for: runningID)
+                continue
+            }
+            if hostConfigSignatures[runningID] != hostSignature(for: desired) {
+                stopHostBridge(for: runningID)
+            }
         }
+
+        // 2. Start host bridges for every profile that has sharing enabled and isn't already running
+        for profile in desiredProfiles {
+            if let existing = hostProcesses[profile.id], existing.isRunning {
+                continue
+            }
+            startHostBridge(for: profile)
+        }
+
+        refreshHostSharingState()
+    }
+
+    private func refreshHostSharingState() {
+        activeHostProfileIDs = Set(hostProcesses.compactMap { id, proc in
+            proc.isRunning ? id : nil
+        })
+        hostSharingActive = activeHostProfileIDs.contains(activeProfileID)
+    }
+
+    private func startHostBridge(for profile: RelayConfig) {
+        guard profile.isConfigured else { return }
         guard let binDir = relayBinDirectory else {
             lastError = "缺少内置 Elixir Release"
-            hostSharingActive = false
             return
         }
 
-        stopHostBridge()
+        stopHostBridge(for: profile.id)
 
         let proc = Process()
         proc.executableURL = binDir.appendingPathComponent("tb-host")
-        var env = relayEnvironment()
-        env["TB_HOST_ID"] = config.hostID
-        env["TB_HOST_NAME"] = config.hostName
+        var env = relayEnvironment(for: profile, tmpSubdir: "host-\(profile.id)")
+        env["TB_HOST_ID"] = profile.hostID
+        env["TB_HOST_NAME"] = profile.hostName
         env["TB_HERDR_SOCKET"] = localHerdrSocketPath
         env["TB_EXIT_ON_STDIN_EOF"] = "1"
+
+        // Only one concurrent tb-host should bind ~/.config/termbridge-relay/cli.sock
+        // so multiple active Relay profiles never fight over the local CLI daemon socket.
+        let ownsCliSocket: Bool
+        if let currentOwner = cliSocketOwnerProfileID,
+           currentOwner != profile.id,
+           let ownerProc = hostProcesses[currentOwner],
+           ownerProc.isRunning {
+            env["TB_CLI_SOCKET"] = "off"
+            ownsCliSocket = false
+        } else {
+            ownsCliSocket = true
+        }
+
         if let execDir = Bundle.main.executableURL?.deletingLastPathComponent() {
             let encoder = execDir.appendingPathComponent("VncJpegEncoder").path
             if FileManager.default.isExecutableFile(atPath: encoder) {
@@ -620,25 +674,34 @@ final class RelayRuntime: ObservableObject {
         proc.standardOutput = logHandle ?? FileHandle.nullDevice
         proc.standardError = logHandle ?? FileHandle.nullDevice
 
+        let profileID = profile.id
         proc.terminationHandler = { [weak self] p in
             Task { @MainActor [weak self] in
-                guard let self, self.hostProcess === p else { return }
-                self.hostProcess = nil
-                self.hostStdinPipe = nil
-                self.hostSharingActive = false
+                guard let self, self.hostProcesses[profileID] === p else { return }
+                self.hostProcesses.removeValue(forKey: profileID)
+                self.hostStdinPipes.removeValue(forKey: profileID)
+                self.hostConfigSignatures.removeValue(forKey: profileID)
+                if self.cliSocketOwnerProfileID == profileID {
+                    self.cliSocketOwnerProfileID = nil
+                }
+                self.refreshHostSharingState()
             }
         }
 
         do {
             try proc.run()
             try? logHandle?.close()
-            hostProcess = proc
-            hostStdinPipe = inPipe
-            hostSharingActive = true
+            hostProcesses[profileID] = proc
+            hostStdinPipes[profileID] = inPipe
+            hostConfigSignatures[profileID] = hostSignature(for: profile)
+            if ownsCliSocket {
+                cliSocketOwnerProfileID = profileID
+            }
+            refreshHostSharingState()
         } catch {
             try? logHandle?.close()
-            lastError = "启动本机共享失败：\(error.localizedDescription)"
-            hostSharingActive = false
+            lastError = "启动本机共享（\(profile.displayProfileName)）失败：\(error.localizedDescription)"
+            refreshHostSharingState()
         }
     }
 
@@ -647,33 +710,51 @@ final class RelayRuntime: ObservableObject {
         let logDir = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/TermBridgeHerdr", isDirectory: true)
         try? fm.createDirectory(at: logDir, withIntermediateDirectories: true)
         let logURL = logDir.appendingPathComponent("host.log")
-        fm.createFile(atPath: logURL.path, contents: nil)
-        return try? FileHandle(forWritingTo: logURL)
+        if !fm.fileExists(atPath: logURL.path) {
+            fm.createFile(atPath: logURL.path, contents: nil)
+        }
+        guard let fh = try? FileHandle(forWritingTo: logURL) else { return nil }
+        fh.seekToEndOfFile()
+        return fh
     }
 
-    private func stopHostBridge() {
-        try? hostStdinPipe?.fileHandleForWriting.close()
-        hostStdinPipe = nil
-        if let proc = hostProcess {
-            hostProcess = nil
+    private func stopHostBridge(for profileID: String) {
+        if let pipe = hostStdinPipes.removeValue(forKey: profileID) {
+            try? pipe.fileHandleForWriting.close()
+        }
+        hostConfigSignatures.removeValue(forKey: profileID)
+        if let proc = hostProcesses.removeValue(forKey: profileID) {
             if proc.isRunning { proc.terminate() }
         }
-        hostSharingActive = false
+        if cliSocketOwnerProfileID == profileID {
+            cliSocketOwnerProfileID = nil
+        }
+        refreshHostSharingState()
     }
 
-    private func relayEnvironment() -> [String: String] {
+    private func stopAllHostBridges() {
+        for id in Array(hostProcesses.keys) {
+            stopHostBridge(for: id)
+        }
+    }
+
+    private func relayEnvironment(for target: RelayConfig? = nil, tmpSubdir: String? = nil) -> [String: String] {
+        let cfg = target ?? config
         var env = ProcessInfo.processInfo.environment
         env["LANG"] = env["LANG"] ?? "en_US.UTF-8"
         env["LC_ALL"] = env["LC_ALL"] ?? "en_US.UTF-8"
-        env["RELAY_URL"] = config.effectiveRelayTemplate
-        env["TB_DISCOVERY_URL"] = config.discoveryURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        env["TB_DISCOVERY_TOKEN"] = config.discoveryToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        env["TB_SECRET"] = config.secret
-        env["TB_TLS_PIN"] = config.normalizedPin
+        env["RELAY_URL"] = cfg.effectiveRelayTemplate
+        env["TB_DISCOVERY_URL"] = cfg.discoveryURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        env["TB_DISCOVERY_TOKEN"] = cfg.discoveryToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        env["TB_SECRET"] = cfg.secret
+        env["TB_TLS_PIN"] = cfg.normalizedPin
         env["RELEASE_DISTRIBUTION"] = "none"
         // Writable RELEASE_TMP inside user temp dir (App bundle is read-only)
-        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory())
+        var tmpDir = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("termbridge-herdr-erl")
+        if let sub = tmpSubdir, !sub.isEmpty {
+            tmpDir = tmpDir.appendingPathComponent(sub)
+        }
         try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         env["RELEASE_TMP"] = tmpDir.path
         return env

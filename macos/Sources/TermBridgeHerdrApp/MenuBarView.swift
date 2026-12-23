@@ -140,14 +140,21 @@ struct MenuBarView: View {
             HStack(spacing: 6) {
                 ForEach(runtime.profiles) { profile in
                     let isActive = profile.id == runtime.activeProfileID
+                    let isSharing = runtime.activeHostProfileIDs.contains(profile.id)
                     Button {
                         if isActive { return }
                         runtime.switchProfile(to: profile.id)
                         if showingSettings { loadDraft() }
                     } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: profile.usesDynamicDiscovery ? "network" : "globe")
-                                .font(.caption2)
+                            if isSharing {
+                                Circle()
+                                    .fill(Color.green)
+                                    .frame(width: 6, height: 6)
+                            } else {
+                                Image(systemName: profile.usesDynamicDiscovery ? "network" : "globe")
+                                    .font(.caption2)
+                            }
                             Text(profile.displayProfileName)
                                 .font(.caption.weight(isActive ? .semibold : .regular))
                                 .lineLimit(1)
@@ -639,8 +646,13 @@ struct MenuBarView: View {
     }
 
     private var localSharingSubtitle: String {
+        let otherCount = runtime.activeHostProfileIDs.subtracting([runtime.activeProfileID]).count
         if runtime.hostSharingActive {
-            return "已上线：\(runtime.config.hostName) (\(runtime.config.hostID))"
+            let base = "已上线：\(runtime.config.hostName) (\(runtime.config.hostID))"
+            return otherCount > 0 ? "\(base) · 另有 \(otherCount) 个中继后台在线" : base
+        }
+        if otherCount > 0 {
+            return "当前中继未共享（另有 \(otherCount) 个中继保持后台在线）"
         }
         return "开启后其他电脑可直接用 Herdr 连入本机"
     }
